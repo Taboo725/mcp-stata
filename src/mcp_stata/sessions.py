@@ -30,6 +30,13 @@ class _SessionSnapshot:
     n_vars: int
     captured_at: str
 
+def _run_worker(conn: Connection, startup_do_file: Optional[str] = None):
+    if startup_do_file:
+        os.environ["MCP_STATA_STARTUP_DO_FILE"] = startup_do_file
+    from mcp_stata.worker import main
+    main(conn, startup_do_file)
+
+
 class StataSession:
     _STATEFUL_METHODS = {
         "run_command",
@@ -53,7 +60,10 @@ class StataSession:
         self._stopping = False
         
         self._parent_conn, self._child_conn = Pipe()
-        self._process = Process(target=self._run_worker, args=(self._child_conn, startup_do_file))
+        # A module-level target: a bound method would pickle this whole object
+        # into the child -- including _parent_conn, so the worker would hold
+        # both ends of its own pipe and never see the server go away.
+        self._process = Process(target=_run_worker, args=(self._child_conn, startup_do_file))
         self._process.daemon = True
         self._process.start()
         
@@ -67,12 +77,6 @@ class StataSession:
         
         self._listener_running = True
         self._listener_task = asyncio.create_task(self._listen_to_worker())
-
-    def _run_worker(self, conn: Connection, startup_do_file: Optional[str] = None):
-        if startup_do_file:
-            os.environ["MCP_STATA_STARTUP_DO_FILE"] = startup_do_file
-        from mcp_stata.worker import main
-        main(conn, startup_do_file)
 
     async def _listen_to_worker(self):
         loop = asyncio.get_running_loop()
