@@ -467,7 +467,7 @@ def test_e2e_background_command_returns_log_path():
 
             payload = tool_payload_dict(result)
             assert payload["data"].get("task_id")
-            assert payload["data"].get("log_path")
+            assert (payload.get("log") or {}).get("path")
 
             task_id = payload["data"]["task_id"]
 
@@ -482,7 +482,7 @@ def test_e2e_background_command_returns_log_path():
                         break
                     await anyio.sleep(0.05)
 
-            assert parsed["data"].get("result")
+            assert parsed["data"].get("stdout") is not None
 
     anyio.run(main)
 
@@ -543,7 +543,7 @@ def test_e2e_background_do_file_returns_log_path(tmp_path):
 
             payload = tool_payload_dict(result)
             assert payload["data"].get("task_id")
-            assert payload["data"].get("log_path")
+            assert (payload.get("log") or {}).get("path")
 
             task_id = payload["data"]["task_id"]
 
@@ -558,6 +558,6 @@ def test_e2e_background_do_file_returns_log_path(tmp_path):
                         break
                     await anyio.sleep(0.05)
 
-            assert parsed["data"].get("result")
+            assert parsed["data"].get("stdout") is not None
 
     anyio.run(main)

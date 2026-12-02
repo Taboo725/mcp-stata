@@ -218,7 +218,8 @@ async def test_status_includes_progress_snapshot(cleanup_tasks):
     assert progress["current_command"] == "xtreg y x, fe"
     assert progress["worker_alive"] is True
     assert progress["state"] == "running"
-    assert any("Still running" in a for a in res["next_actions"])
+    # A healthy poll carries no boilerplate: the instructions came with the task.
+    assert not res.get("next_actions")
 
 
 @pytest.mark.asyncio
@@ -231,7 +232,7 @@ async def test_wait_is_capped_so_long_jobs_report_back(cleanup_tasks, monkeypatc
     res = _unwrap(await stata_task_status("capped", wait=True, timeout=600, poll_interval=0.05))
     assert time.monotonic() - start < 3
     assert res["data"]["status"] == "timeout"
-    assert "still running" in res["data"]["error"]
+    assert res["success"] is True and not res.get("error")
     assert "progress" in res["data"]
 
 
@@ -350,7 +351,7 @@ async def test_slow_sync_run_is_promoted_and_completes(cleanup_tasks, monkeypatc
     assert final["data"]["status"] == "done"
     assert final["data"]["progress"]["state"] == "done"
     assert final["data"]["progress"]["lines_done"] == 6
-    assert final["data"]["result"] is not None
+    assert final["data"]["rc"] == 0 and "stdout" in final["data"]
 
 
 @pytest.mark.asyncio
@@ -392,7 +393,8 @@ async def test_cancel_tool_stops_promoted_task(cleanup_tasks, monkeypatch):
         task_id = res["data"]["task_id"]
         await stata_control(action="cancel", id=task_id)
         final = _unwrap(await stata_task_status(task_id, wait=True, timeout=5, poll_interval=0.05))
-    assert final["data"]["status"] == "failed"
+    assert final["data"]["status"] == "cancelled"
+    assert final["data"]["progress"]["state"] == "cancelled"
     assert fake.cancelled
 
 

@@ -52,7 +52,9 @@ from .toolkit_catalog_data import SKILLS, SKILL_BY_ID, CHECKLISTS
 from .statest import runner as statest_runner
 from .fastmcp_schema_slim import install_slim_tool_schemas
 from .fastmcp_text_compact import install_compact_fastmcp_tool_text
-from . import task_progress
+from . import dofile, task_progress, task_store
+from .smcl.smcl2html import strip_smcl
+from contextlib import asynccontextmanager
 
 
 
@@ -144,8 +146,30 @@ def setup_logging():
 
 
 
+@asynccontextmanager
+async def _warm_default_session(_app: FastMCP):
+    """Start the default Stata session without holding up the MCP handshake.
+
+    Stata's first start can take longer than a host's connect timeout (Claude
+    Code allows 30s), and the server used to finish it before serving at all.
+    Now the handshake completes at once; the first call on ``default`` waits
+    for the session if it is still starting.
+    """
+    async def _start() -> None:
+        try:
+            await session_manager.start()
+        except Exception as exc:
+            logger.warning("Default Stata session failed to start; the next call retries: %s", exc)
+
+    warmup = asyncio.create_task(_start())
+    try:
+        yield {}
+    finally:
+        warmup.cancel()
+
+
 # Initialize FastMCP
-mcp = FastMCP("mcp-stata")
+mcp = FastMCP("mcp-stata", lifespan=_warm_default_session)
 # Set version on the underlying server to expose it in InitializeResult
 mcp._mcp_server.version = SERVER_VERSION
 install_compact_fastmcp_tool_text()
@@ -528,6 +552,22 @@ class BackgroundTask:
     # Set once a status call has shown this task finished, so the all-tasks
     # view reports each completion once.
     reported: bool = False
+    cancelled: bool = False
+    rc: Optional[int] = None
+    # Outcome file (see task_store); its appearance signals completion.
+    done_file: Optional[str] = None
+
+    @property
+    def status(self) -> str:
+        if self.done:
+            return "cancelled" if self.cancelled else "failed" if self.error else "done"
+        return "queued" if _task_queue_state(self) is not None else "running"
+
+    def settle(self) -> None:
+        """Mark finished and record the outcome on disk (overriding the worker's)."""
+        self.progress.mark_finished()
+        self.done = True
+        task_store.finish(self.done_file, status=self.status, rc=self.rc, error=self.error)
 
 
 _background_tasks: Dict[str, BackgroundTask] = {}
@@ -789,7 +829,7 @@ def _install_stdout_filter() -> None:
 
 
 TASK_WAIT_MAX_ENV = "MCP_STATA_TASK_WAIT_MAX"
-_DEFAULT_TASK_WAIT_MAX = 120.0
+_DEFAULT_TASK_WAIT_MAX = 1800.0
 AUTO_BACKGROUND_ENV = "MCP_STATA_AUTO_BACKGROUND_AFTER"
 _DEFAULT_AUTO_BACKGROUND_AFTER = 60.0
 
@@ -1025,23 +1065,28 @@ def _artifact_refs_from_result(result: CommandResponse) -> list[ArtifactRef]:
     return refs
 
 
+OUTPUT_HINT = (
+    "Narrow the output with filter_pattern=, or search the log with "
+    "stata_read_log(path=<log path>, query=...)"
+)
+
+
 def _truncate_text(
     text: str | None,
     limit: int = 5000,
     hint: str = "Use stata_read_log for full output",
+    head_share: float = 1 / 3,
 ) -> str | None:
     """Shorten *text* to *limit* characters, keeping both ends.
 
-    Stata output carries the echoed command and any error message at the top
-    and the results table at the bottom, so a tail-only window can drop the
-    very lines that say what ran. Keep a head as well as a tail.
-
-    *hint* names the cheaper way to reach the rest, and differs by caller:
-    command output is recoverable from the log, help text is not.
+    A tail-only window can drop the lines that say what ran, so a head is kept
+    too; *head_share* sets how much of the budget it gets. *hint* names the
+    cheaper way to reach the rest, and differs by caller: command output is
+    recoverable from the log, help text is not.
     """
     if not text or len(text) <= limit:
         return text
-    head_chars = limit // 3
+    head_chars = int(limit * head_share)
     tail_chars = limit - head_chars
     return (
         text[:head_chars]
@@ -1051,14 +1096,59 @@ def _truncate_text(
     )
 
 
+_RC_LINE_RE = re.compile(r"^r\(\d+\);$")
+_ERROR_EXCERPT_LINES = 12
+
+
+def _error_excerpt(details: str | None) -> str | None:
+    """The failing command, its message and ``r(...)``, as plain text.
+
+    The client's error context is raw SMCL that runs from a few lines before
+    the error to the end of the log -- the same text the output already holds.
+    Keep only the block that failed.
+    """
+    if not details:
+        return details
+    lines = [line.rstrip() for line in strip_smcl(details).splitlines() if line.strip()]
+    if not lines:
+        return None
+    end = next((i for i, line in enumerate(lines) if _RC_LINE_RE.match(line.strip())), len(lines) - 1)
+    start = next((i for i in range(end, -1, -1) if lines[i].startswith(". ")), 0)
+    return "\n".join(lines[max(start, end + 1 - _ERROR_EXCERPT_LINES): end + 1])
+
+
 def _command_data(result: CommandResponse) -> dict[str, Any]:
-    return {
+    """Each piece of output once.
+
+    Execution paths put the error context in ``stderr`` as well as in
+    ``error.details``, and both repeat what ``stdout`` holds; keep ``stderr``
+    only when it says something the others do not. The output keeps a short
+    head (the echoed command) and spends the rest on the tail, where results
+    and errors land.
+    """
+    data: dict[str, Any] = {
         "command": result.command,
         "rc": result.rc,
-        "stdout": _truncate_text(result.stdout),
-        "stderr": _truncate_text(result.stderr),
-        "smcl_output": None,
+        "stdout": _truncate_text(result.stdout, hint=OUTPUT_HINT, head_share=0.2),
     }
+    stderr = result.stderr
+    duplicate = stderr and (
+        (result.error is not None and stderr == result.error.details) or stderr in (result.stdout or "")
+    )
+    if stderr and not duplicate:
+        data["stderr"] = _truncate_text(stderr)
+    return data
+
+
+def _compact_error(error: ErrorEnvelope | None, result: CommandResponse) -> ErrorEnvelope | None:
+    if error is None:
+        return None
+    return error.model_copy(update={
+        "details": _error_excerpt(error.details),
+        # Already at the top level of the envelope.
+        "command": None if error.command == result.command else error.command,
+        "log_path": None if error.log_path == result.log_path else error.log_path,
+    })
 
 
 def _build_envelope(
@@ -1097,20 +1187,17 @@ def _envelope_legacy_json(envelope: ToolEnvelope) -> str:
 
 
 def _command_result_envelope(tool: str, session_id: str, result: CommandResponse) -> ToolEnvelope:
-    next_actions: list[str] = []
-    if result.log_path:
-        next_actions.append("Use stata_read_log with the returned log path for full output.")
-    if not result.success:
-        next_actions.append("Inspect error_details and log output before retrying.")
+    data = _command_data(result)
+    truncated = data["stdout"] != result.stdout
     return _build_envelope(
         tool=tool,
         success=result.success,
         session_id=session_id,
-        data=_command_data(result),
-        error=result.error,
+        data=data,
+        error=_compact_error(result.error, result),
         artifacts=_artifact_refs_from_result(result),
         log_path=result.log_path,
-        next_actions=next_actions,
+        next_actions=[f"Output was truncated. {OUTPUT_HINT}."] if truncated else [],
     )
 
 
@@ -1126,8 +1213,6 @@ def _format_command_result(result: CommandResponse, raw: bool, as_json: bool, se
         return result.log_path or ""
     
     envelope = _command_result_envelope("stata_run", session_id, result)
-    if envelope.error and envelope.error.details:
-        envelope.error.details = _truncate_text(envelope.error.details)
     if as_json:
         return _envelope_legacy_json(envelope)
     return envelope
@@ -1229,174 +1314,190 @@ async def stata_task_status(
     tail_lines: int = 0,
     as_json: bool = False,
 ) -> ToolEnvelope | str:
-    """Return task status for background executions.
+    """Status of a background task, or of all of them.
 
-    Provides detailed information about the state of a background task initiated
-    via `stata_run` with `background=True`. Supports optional blocking wait for
-    task completion.
+    Every `stata_run(background=True)` task (or auto-backgrounded run) must be
+    collected before the turn ends: post-return notifications are not surfaced to
+    the model. While a task runs, each call returns only its progress; once it
+    finishes, the call returns the command's output, rc and error, once.
 
-    **Critical usage pattern**: Every `stata_run(background=True)` task MUST be
-    resolved before returning to the user. You can do other work in between — fire
-    multiple background tasks, load data, inspect results — but you must call this
-    tool with `wait=True` on every task_id before the turn ends. Post-return
-    notifications are NOT surfaced to the model, so without an explicit wait call
-    the task completes silently and the conversation stalls.
-
-    Parallel example (fire two tasks, then wait on both):
-
-        t1 = stata_run(code="...", background=True)   # task_id in t1.data.task_id
-        t2 = stata_run(code="...", background=True)   # task_id in t2.data.task_id
-        # ... do other work ...
-        r1 = stata_task_status(task_id=t1.data.task_id, wait=True, timeout=<N>, tail_lines=<M>)
-        r2 = stata_task_status(task_id=t2.data.task_id, wait=True, timeout=<N>, tail_lines=<M>)
-        # if status == "timeout", call again until "done" or "failed"
+    For long jobs, wait on the `done_file` that stata_run returned with the host's
+    background mechanism instead of polling, then call this once.
 
     Args:
-        task_id: The unique identifier of the background task to query, or "all" for one
-            row per active task plus tasks finished since the last check (each reported
-            once); with wait=True, "all" returns as soon as any task finishes.
-        wait: If True, the call will block until the task finishes or the timeout is reached.
-        timeout: Maximum seconds to wait, capped at MCP_STATA_TASK_WAIT_MAX (default 120) so
-            long jobs report back regularly. On status='timeout' the task is still running:
-            relay data.progress.summary to the user and call again.
-        poll_interval: Delay between checks (in seconds) when waiting for completion.
-        tail_lines: Lines of log to include in the response. Set based on how much output you
-            expect: 0 if you plan to call stata_read_log separately, 20-50 for quick
-            spot-checks, 100+ for verbose scripts where you want the full tail inline.
+        task_id: The task to query, or "all" for one row per active task plus tasks
+            finished since the last check (each reported once); with wait=True, "all"
+            returns as soon as any task finishes.
+        wait: Block until the task finishes or `timeout` passes.
+        timeout: Seconds to wait, capped at MCP_STATA_TASK_WAIT_MAX (default 1800). Keep it
+            below your client's tool-call timeout. status="timeout" means still running.
+        poll_interval: Seconds between checks while waiting.
+        tail_lines: Lines of the log to include (log.tail); 0 for none.
 
     Returns:
-        A JSON object containing task details: status (started, running, done, failed, timeout,
-        not_found), timestamps, log path, the final result if completed, and data.progress:
-        elapsed_s, lines_done/lines_total/percent (do-files), current_command, quiet_for_s and
-        a `state` of running, busy_silent (no output but computing), possibly_stuck (no output,
-        idle CPU) or worker_dead.
+        data.status: queued, running, timeout (still running), done, failed, cancelled,
+        not_found -- or, for a task started by a server process that has since
+        restarted, orphaned (its Stata worker is still running it) or
+        killed_on_restart. data.progress: elapsed_s, lines_done/lines_total/percent
+        (do-files), current_command, quiet_for_s and a `state` of running,
+        busy_silent (no output but computing), possibly_stuck (no output, idle CPU)
+        or worker_dead, plus a one-line summary.
     """
     _log_tool_call("stata_task_status")
     if task_id in {"all", "*"}:
         return await _all_tasks_status(wait=wait, timeout=timeout, poll_interval=poll_interval, as_json=as_json)
-    start_time = time.time()
-    cap = _task_wait_cap()
-    if wait and cap > 0 and timeout > cap:
-        # Return at least every `cap` seconds with a progress snapshot, so a
-        # long job reads as a moving progress report rather than a hung call.
-        timeout = cap
+    deadline = time.monotonic() + (_capped_wait(timeout) if wait else 0.0)
     while True:
-        task_info = _background_tasks.get(task_id)
-        if task_info is None:
-            envelope = _build_envelope(
-                tool="stata_task_status",
-                success=False,
-                data=TaskResult(task_id=task_id, status="not_found").model_dump(),
-                error=ErrorEnvelope(message=f"Task {task_id} not found"),
-            )
-            return _envelope_legacy_json(envelope) if as_json else envelope
-
-        if task_info.done or not wait or (time.time() - start_time >= timeout):
-            status = "running"
-            if task_info.done:
-                status = "failed" if task_info.error else "done"
-            elif _task_queue_state(task_info) is not None:
-                status = "queued"
-            
-            if task_info.done:
-                task_info.reported = True
-            res = {
-                "task_id": task_id,
-                "session_id": task_info.session_id,
-                "status": status,
-                "kind": task_info.kind,
-                "created_at": task_info.created_at.isoformat(),
-                "log_path": task_info.log_path,
-                "error": task_info.error,
-                "error_details": task_info.error_details.model_dump() if task_info.error_details else None,
-                "result": task_info.result if task_info.done else None
-            }
-            if tail_lines > 0:
-                res["tail"] = _tail_file(task_info.log_path, tail_lines)
-            
-            # If it failed and no tail was requested, add a small tail anyway for visibility
-            if status == "failed" and tail_lines <= 0:
-                res["error_tail"] = _tail_file(task_info.log_path, 10)
-
-            if not task_info.done and wait and (time.time() - start_time >= timeout) and status != "queued":
-                res["status"] = "timeout"
-                res["error"] = f"Task did not complete within {timeout:g} seconds; it is still running."
-            res["progress"] = await _task_progress_snapshot(task_info, status)
-            status_actions: list[str] = []
-            advice = task_progress.stall_advice(res["progress"], task_info.session_id)
-            if advice:
-                status_actions.append(advice)
-            if not task_info.done:
-                status_actions.append(
-                    f"Still running ({res['progress']['summary']}). Tell the user, then call "
-                    f"stata_task_status(task_id='{task_id}', wait=True) again."
-                )
-            envelope = _build_envelope(
-                tool="stata_task_status",
-                success=status in {"running", "queued", "done"},
-                data=res,
-                error=task_info.error_details if task_info.error_details else (
-                    ErrorEnvelope(message=res["error"]) if res.get("error") and status not in {"running", "queued", "done"} else None
-                ),
-                log_path=task_info.log_path,
-                log_tail=res.get("tail") or res.get("error_tail"),
-                next_actions=status_actions,
-            )
-            return _envelope_legacy_json(envelope) if as_json else envelope
-
+        info = _background_tasks.get(task_id)
+        record = None if info is not None else task_store.load(task_id)
+        settled = info.done if info is not None else (record or {}).get("status") not in _UNSETTLED
+        if settled or time.monotonic() >= deadline:
+            break
         await asyncio.sleep(poll_interval)
+
+    if info is not None:
+        envelope = await _live_task_envelope(info, timed_out=wait and not info.done, tail_lines=tail_lines)
+    else:
+        envelope = _persisted_task_envelope(task_id, record, tail_lines=tail_lines)
+    return _envelope_legacy_json(envelope) if as_json else envelope
+
+
+def _capped_wait(timeout: float) -> float:
+    # Return at least every `cap` seconds, so a long job reads as a sequence
+    # of progress reports rather than one call that never comes back.
+    cap = _task_wait_cap()
+    return min(timeout, cap) if cap > 0 else timeout
+
+
+async def _live_task_envelope(info: BackgroundTask, *, timed_out: bool, tail_lines: int) -> ToolEnvelope:
+    status = info.status
+    progress = await _task_progress_snapshot(info, status)
+    data: dict[str, Any] = {
+        "task_id": info.task_id,
+        "status": "timeout" if timed_out and status == "running" else status,
+        "progress": progress,
+    }
+    tail = _tail_file(info.log_path, tail_lines) if tail_lines > 0 else None
+    if not info.done:
+        # Polled repeatedly: say only what changed. The task's instructions
+        # were given once, when it started.
+        advice = task_progress.stall_advice(progress, info.session_id)
+        return _build_envelope(
+            tool="stata_task_status",
+            success=True,
+            session_id=info.session_id,
+            data=data,
+            log_path=info.log_path,
+            log_tail=tail,
+            next_actions=[advice] if advice else [],
+        )
+
+    info.reported = True
+    data["kind"] = info.kind
+    result = info.result
+    error = info.error_details or (ErrorEnvelope(message=info.error) if info.error else None)
+    extras: dict[str, Any] = {}
+    if isinstance(result, ToolEnvelope):
+        # The command's own envelope, flattened in: one copy of its output.
+        if isinstance(result.data, dict):
+            data.update(result.data)
+        error = result.error or error
+        extras = {"artifacts": result.artifacts, "warnings": result.warnings, "next_actions": result.next_actions}
+    elif result is not None:
+        data["result"] = result
+    return _build_envelope(
+        tool="stata_task_status",
+        success=status == "done",
+        session_id=info.session_id,
+        data=data,
+        error=error,
+        log_path=info.log_path,
+        log_tail=tail,
+        **extras,
+    )
+
+
+_UNSETTLED = {"running", "orphaned"}
+_PERSISTED_NOTES = {
+    "running": (
+        "Running under another mcp-stata server process (pid {server_pid}), e.g. another host's; "
+        "query it there for the output, or wait here for the outcome."
+    ),
+    "orphaned": (
+        "Started before the server restarted and still running in its Stata worker (pid {worker_pid}). "
+        "It cannot be cancelled from here. Wait with wait=True (or for done_file to appear), then read the log."
+    ),
+    "killed_on_restart": (
+        "Its Stata worker exited together with the server that started it, before the task finished. "
+        "Check the log for how far it got, then rerun it."
+    ),
+}
+_PERSISTED_DONE_NOTE = "Finished while the server that started it was gone; the output is only in the log."
+
+
+def _persisted_task_envelope(task_id: str, record: Optional[dict[str, Any]], *, tail_lines: int) -> ToolEnvelope:
+    """Status of a task known only from disk: started by an earlier server process."""
+    if record is None:
+        return _build_envelope(
+            tool="stata_task_status",
+            success=False,
+            data=TaskResult(task_id=task_id, status="not_found").model_dump(exclude_none=True),
+            error=ErrorEnvelope(message=f"Task {task_id} not found"),
+        )
+    status = record["status"]
+    data = {key: record[key] for key in (
+        "task_id", "status", "kind", "rc", "command", "created_at", "finished_at", "done_file",
+    ) if record.get(key) is not None}
+    data["note"] = _PERSISTED_NOTES.get(status, _PERSISTED_DONE_NOTE).format(**record)
+    error = None
+    if record.get("error") or status == "killed_on_restart":
+        error = ErrorEnvelope(message=record.get("error") or "Interrupted by a server restart.", rc=record.get("rc"))
+    log_path = record.get("log_path")
+    return _build_envelope(
+        tool="stata_task_status",
+        success=status == "done" or status in _UNSETTLED,
+        session_id=record.get("session_id"),
+        data=data,
+        error=error,
+        log_path=log_path,
+        # No result was captured, so the log is the only output there is.
+        log_tail=_tail_file(log_path, tail_lines or 20),
+    )
 
 
 async def _all_tasks_status(*, wait: bool, timeout: float, poll_interval: float, as_json: bool) -> ToolEnvelope | str:
-    cap = _task_wait_cap()
-    if wait and cap > 0 and timeout > cap:
-        timeout = cap
-    start = time.time()
-
-    def _fresh_finished() -> bool:
-        return any(t.done and not t.reported for t in _background_tasks.values())
-
-    while wait and not _fresh_finished():
-        if not any(not t.done for t in _background_tasks.values()):
-            break
-        if time.time() - start >= timeout:
+    deadline = time.monotonic() + (_capped_wait(timeout) if wait else 0.0)
+    while time.monotonic() < deadline:
+        tasks = _background_tasks.values()
+        if any(t.done and not t.reported for t in tasks) or all(t.done for t in tasks):
             break
         await asyncio.sleep(poll_interval)
 
     rows: list[dict[str, Any]] = []
-    counts = {"queued": 0, "running": 0, "done": 0, "failed": 0}
+    counts: dict[str, int] = {}
     for info in sorted(_background_tasks.values(), key=lambda t: t.created_at.timestamp()):
         if info.done and info.reported:
             continue
-        if info.done:
-            status = "failed" if info.error else "done"
-        elif _task_queue_state(info) is not None:
-            status = "queued"
-        else:
-            status = "running"
+        status = info.status
         snapshot = await _task_progress_snapshot(info, status)
         row: dict[str, Any] = {
             "task_id": info.task_id,
             "session_id": info.session_id,
             "kind": info.kind,
             "status": status,
-            "state": snapshot.get("state"),
             "summary": snapshot.get("summary"),
         }
         if info.error:
             row["error"] = info.error[:300]
-        if info.done:
-            info.reported = True
-        counts[status] += 1
+        info.reported = info.done
+        counts[status] = counts.get(status, 0) + 1
         rows.append(row)
+    for record in task_store.orphaned(set(_background_tasks)):
+        rows.append({key: record.get(key) for key in ("task_id", "session_id", "kind", "status", "log_path")})
+        counts["orphaned"] = counts.get("orphaned", 0) + 1
 
     next_actions: list[str] = []
-    if counts["queued"] or counts["running"]:
-        next_actions.append(
-            "Call stata_task_status(task_id='all', wait=True) to wait for the next task to finish; "
-            "tell the user each task's summary in between."
-        )
-    if counts["done"] or counts["failed"]:
+    if counts.get("done") or counts.get("failed"):
         next_actions.append("Fetch a finished task's output with stata_task_status(task_id=<id>).")
     envelope = _build_envelope(
         tool="stata_task_status",
@@ -1502,6 +1603,8 @@ async def stata_run(
     exclude_pattern: Optional[str] = None,
     read_only: bool = False,
     allow_unsafe_paths: bool = False,
+    section: Optional[str] = None,
+    echo_includes: bool = False,
 ) -> ToolEnvelope | str:
     """Executes Stata code or a .do file.
 
@@ -1509,17 +1612,22 @@ async def stata_run(
     synchronous execution and background processing for long-running scripts.
 
     **Background mode** (`background=True`) returns a `task_id` immediately while
-    execution continues in a separate task. Because post-return notifications are
-    NOT surfaced back to the model, you MUST immediately call
-    `stata_task_status(task_id=<id>, wait=True, timeout=300, tail_lines=50)` right
-    after this tool returns. Loop on that call until `status` is `'done'` or
-    `'failed'`. Skipping the follow-up call will stall the conversation.
+    execution continues in a separate task. Post-return notifications are NOT
+    surfaced to the model, so collect every task before the turn ends: call
+    `stata_task_status(task_id=<id>, wait=True, timeout=<N>)` until `status` is
+    `done`, `failed` or `cancelled`. For a long job, prefer waiting on the returned
+    `done_file` with the host's own background mechanism (e.g. a background shell
+    command that loops until the file exists), which costs no context while it
+    waits; then call stata_task_status once for the result.
 
     A synchronous call still running after MCP_STATA_AUTO_BACKGROUND_AFTER seconds
     (default 60; 0 disables) returns early with `auto_backgrounded: true` and a
-    `task_id`; follow it with `stata_task_status` exactly as for background mode.
+    `task_id`; follow it exactly as for background mode.
 
-    Stata output is captured in real-time and written to a temporary log file.
+    Do-file debugging: `section` runs one part of a do-file -- `"120-180"` (lines) or
+    the text of a `**#` bookmark -- after the file's setup lines (include, global,
+    local, cd, set, ...), so an error near the end of a long file can be checked in
+    seconds instead of rerunning everything before it.
 
     Args:
         code: The Stata command string or the absolute path to a .do file.
@@ -1534,35 +1642,34 @@ async def stata_run(
         max_output_lines: Optional limit for the number of lines returned in synchronous mode.
         cwd: Optional working directory for the Stata process during execution.
         session_id: The ID of the Stata session to use (defaults to "default"). Stata runs
-            one command at a time per session; pass "auto" to run on an idle worker session
-            (auto-1, auto-2, ... up to MCP_STATA_MAX_AUTO_SESSIONS, default 3) so independent
-            jobs run in parallel. Auto sessions start empty: load data inside the job. The
-            result's session_id says which one was used.
+            one command at a time per session. When another job (yours, a subagent's) is
+            occupying "default", pass "auto": it runs on an idle worker session (auto-1,
+            auto-2, ... up to MCP_STATA_MAX_AUTO_SESSIONS, default 3) in parallel instead of
+            queueing. Auto sessions start empty: load data inside the job. The result's
+            session_id says which one was used.
         strip_smcl: If True, removes Stata SMCL tags from the output for readability.
-        filter_pattern: Optional regex to include only matching lines in the output.
+        filter_pattern: Regex; return only matching lines. The cheapest way to read results
+            out of a long run.
         exclude_pattern: Optional regex to omit matching lines from the output.
+        read_only: Refuse commands that modify data or files.
+        allow_unsafe_paths: Run files outside the allowed roots (the project, cwd, the
+            temp directory and MCP_STATA_ALLOWED_ROOTS).
+        section: Do-files only. Run just these lines ("120-180") or this `**#` bookmark,
+            after the file's setup lines.
+        echo_includes: Do-files only. Echo the contents of `include`d files. Off by default:
+            includes run as `quietly include`, so setup files do not flood the output
+            (their errors still show).
 
     Returns:
-        For sync calls: The execution output (JSON or raw text). Note: the return
-            value keeps the head and tail (max 5,000 chars) for token efficiency.
-            Use `stata_read_log` on the provided `log_path` for full execution details.
-        For background calls: A JSON object containing `task_id` and initial status.
-            You MUST call stata_task_status(wait=True) immediately after receiving this.
+        For sync calls: The execution output. Long output keeps a short head and a long
+            tail (max 5,000 chars); use filter_pattern or `stata_read_log` for the rest.
+        For background calls: `task_id`, `done_file` and the initial status.
     """
     risk = _classify_command_risk(code)
-    warnings = []
-    if risk["categories"]:
-        warnings.append(f"Command risk categories: {', '.join(risk['categories'])}.")
-    for marker, message in (
-        ("shell", "Shell execution detected in the submitted command."),
-        ("erase", "Destructive file deletion detected in the submitted command."),
-        ("ssc install", "Package installation detected in the submitted command."),
-        ("net install", "Package installation detected in the submitted command."),
-        ("http://", "External URL detected in the submitted command."),
-        ("https://", "External URL detected in the submitted command."),
-    ):
-        if marker in code.lower():
-            warnings.append(message)
+    # Editing data and writing files is what analysis does; flag only what
+    # deserves a second look, so the warning still means something.
+    notable = [c for c in risk["categories"] if c in _NOTABLE_RISKS]
+    warnings = [f"Command risk: {', '.join(notable)}."] if notable else []
 
     if read_only and risk["categories"]:
         envelope = _build_envelope(
@@ -1585,13 +1692,28 @@ async def stata_run(
                     tool="stata_run",
                     success=False,
                     session_id=session_id,
-                    error=ErrorEnvelope(message=reason or "Path is not allowed."),
-                    warnings=["Set allow_unsafe_paths=True only when you explicitly trust the path."],
+                    error=ErrorEnvelope(message=f"{reason or 'Path is not allowed.'} ({candidate})"),
+                    next_actions=[
+                        "If you trust this path, retry with allow_unsafe_paths=True. To allow its directory "
+                        "permanently, add it to MCP_STATA_ALLOWED_ROOTS in the server's environment."
+                    ],
                 )
                 return _envelope_legacy_json(envelope) if as_json else envelope
             if not allowed:
                 path_warnings.append(reason or "Path is outside the default allowlist.")
         warnings.extend(path_warnings)
+
+    prepared: Optional[dofile.PreparedDoFile] = None
+    try:
+        if is_file:
+            prepared = dofile.prepare(code, cwd=cwd, section=section, echo_includes=echo_includes)
+        elif section:
+            raise ValueError("section= applies to do-files only (is_file=True).")
+    except ValueError as exc:
+        envelope = _build_envelope(
+            tool="stata_run", success=False, session_id=session_id, error=ErrorEnvelope(message=str(exc)),
+        )
+        return _envelope_legacy_json(envelope) if as_json else envelope
 
     claim: dict[str, str] = {}
     if session_id == AUTO_SESSION_ID:
@@ -1614,6 +1736,10 @@ async def stata_run(
         task=None,
         created_at=datetime.now(timezone.utc),
         session_id=session_id,
+        done_file=str(task_store.done_path(task_id)),
+    )
+    task_store.save(
+        task_id, session_id=session_id, kind=task_info.kind, command=code[:300], done_file=task_info.done_file,
     )
 
     async def notify_log(text: str) -> None:
@@ -1651,6 +1777,7 @@ async def stata_run(
             payload = json.loads(text)
             if isinstance(payload, dict) and payload.get("event") == "log_path":
                 task_info.log_path = payload.get("path")
+                task_store.save(task_id, log_path=task_info.log_path)
                 if ctx.request_id is not None and task_info.log_path:
                     _request_log_paths[str(ctx.request_id)] = task_info.log_path
         except Exception:
@@ -1709,13 +1836,17 @@ async def stata_run(
             return await _run_logic_inner()
         finally:
             _release_claim()
+            if prepared is not None:
+                prepared.cleanup()
 
     async def _run_logic_inner() -> CommandResponse:
         stata_session = await _open_session()
         task_info.worker_session = stata_session
+        task_store.save(task_id, session_id=session_id, worker_pid=_task_worker(task_info)[1])
         method = "run_do_file" if is_file else "run_command"
         params = {
-            "path" if is_file else "code": code,
+            "path" if is_file else "code": prepared.path if prepared is not None else code,
+            "done_file": task_info.done_file,
             "strip_smcl": strip_smcl,
             "filter_pattern": filter_pattern,
             "exclude_pattern": exclude_pattern,
@@ -1737,11 +1868,13 @@ async def stata_run(
             notify_progress=tracked_progress,
             label=task_id,
         )
-        return CommandResponse.model_validate(result_dict)
+        response = CommandResponse.model_validate(result_dict)
+        return prepared.restore(response) if prepared is not None else response
 
     async def _run_task(running: "asyncio.Future[CommandResponse] | None" = None) -> None:
         try:
             result = await (running if running is not None else _run_logic())
+            task_info.rc = result.rc
             if not task_info.log_path and result.log_path:
                 task_info.log_path = result.log_path
             if result.error:
@@ -1755,12 +1888,12 @@ async def stata_run(
                 ui_channel.notify_potential_dataset_change(session_id)
         except asyncio.CancelledError:
             task_info.error = "Operation cancelled"
+            task_info.cancelled = True
             raise
         except Exception as exc:
             task_info.error = str(exc)
         finally:
-            task_info.progress.mark_finished()
-            task_info.done = True
+            task_info.settle()
             if background or running is not None:
                 await _notify_task_done(session, task_info, request_id)
 
@@ -1774,8 +1907,8 @@ async def stata_run(
             running.cancel()
         if wrapper.cancelled() and not task_info.error:
             task_info.error = "Operation cancelled"
-        task_info.progress.mark_finished()
-        task_info.done = True
+            task_info.cancelled = True
+        task_info.settle()
 
     if background:
         if session is None:
@@ -1789,8 +1922,7 @@ async def stata_run(
         _register_task(task_info)
         await _wait_for_log_path(task_info)
         queued = _task_queue_state(task_info)
-        submit_data = TaskResult(task_id=task_id, status="queued" if queued else "started").model_dump()
-        submit_data["log_path"] = task_info.log_path
+        submit_data = {"task_id": task_id, "status": "queued" if queued else "started", "done_file": task_info.done_file}
         if queued:
             submit_data["queued_behind"] = _describe_request(queued.get("executing"))
             warnings = warnings + [_busy_session_warning(session_id, submit_data["queued_behind"])]
@@ -1801,11 +1933,7 @@ async def stata_run(
             data=submit_data,
             log_path=task_info.log_path,
             warnings=warnings,
-            next_actions=[
-                        f"Before returning to the user, call stata_task_status(task_id='{task_id}', wait=True, timeout=<N>, tail_lines=<M>) to collect the result. Choose timeout based on expected runtime; choose tail_lines based on how much output you want inline. You may do other work first (e.g. launch parallel tasks), but every background task must be waited on before the turn ends.",
-                "If stata_task_status returns status='timeout', the task is still running: tell the user data.progress.summary and call it again. Repeat until status is 'done' or 'failed'.",
-                "After status='done', read data.result for the output. Use stata_read_log with log_path for the full log.",
-            ],
+            next_actions=_follow_up_actions(task_id),
         )
         return _envelope_legacy_json(envelope) if as_json else envelope
     else:
@@ -1838,18 +1966,19 @@ async def stata_run(
                 tool="stata_run",
                 success=True,
                 session_id=session_id,
-                data=TaskResult(task_id=task_id, status="started").model_dump()
-                | {"log_path": task_info.log_path, "auto_backgrounded": True, "progress": snapshot},
+                data={
+                    "task_id": task_id,
+                    "status": "started",
+                    "auto_backgrounded": True,
+                    "done_file": task_info.done_file,
+                    "progress": snapshot,
+                },
                 log_path=task_info.log_path,
                 warnings=warnings + [
                     f"Still running after {budget:g}s, so it continues in the background "
                     f"(set {AUTO_BACKGROUND_ENV}=0 to always wait)."
                 ],
-                next_actions=[
-                    f"Call stata_task_status(task_id='{task_id}', wait=True, timeout=<N>, tail_lines=<M>) to follow it; each call returns data.progress (elapsed time, lines done, current command, stall diagnosis).",
-                    "Tell the user the job is still running, quoting data.progress.summary, before waiting again.",
-                    f"To stop it, call stata_control(action='cancel', id='{task_id}').",
-                ],
+                next_actions=_follow_up_actions(task_id),
             )
             return _envelope_legacy_json(envelope) if as_json else envelope
         result = running.result()
@@ -1857,15 +1986,25 @@ async def stata_run(
         if ui_channel:
             ui_channel.notify_potential_dataset_change(session_id)
         logger.info("stata_run sync result: %s", result)
-        formatted = _format_command_result(result, raw=raw, as_json=as_json, session_id=session_id)
-        if isinstance(formatted, ToolEnvelope):
-            formatted.data = {
-                **(formatted.data if isinstance(formatted.data, dict) else {}),
-                "risk": risk,
-                "read_only": read_only,
-            }
-            formatted.warnings.extend(warnings)
-        return formatted
+        formatted = _format_command_result(result, raw=raw, as_json=False, session_id=session_id)
+        if not isinstance(formatted, ToolEnvelope):
+            return formatted
+        formatted.warnings.extend(warnings)
+        return _envelope_legacy_json(formatted) if as_json else formatted
+
+
+_NOTABLE_RISKS = ("destructive", "package-installing", "external-url")
+
+
+def _follow_up_actions(task_id: str) -> list[str]:
+    """How to collect a task: said once, when it starts, not on every poll."""
+    return [
+        f"Collect it before the turn ends: stata_task_status(task_id='{task_id}', wait=True, timeout=<N>) "
+        "until status is done, failed or cancelled; relay data.progress.summary while it runs. "
+        "For a long job, wait instead for data.done_file to exist using a host background command "
+        "(no context cost), then call stata_task_status once.",
+        f"To stop it: stata_control(action='cancel', id='{task_id}').",
+    ]
 
 
 def _read_log_logic(path: str, offset: int = 0, max_bytes: int = 65536) -> str:
@@ -3300,12 +3439,9 @@ def main():
     # Initialize UI channel with default session proxy logic if needed
     # (Simplified for now, UI might only show default session)
     global ui_channel
-    
-    async def init_sessions():
-        await session_manager.start()
 
-    asyncio.run(init_sessions())
-
+    # The default session is started by _warm_default_session, inside the
+    # server's own event loop, so the handshake never waits for Stata.
     mcp.run()
 
 if __name__ == "__main__":

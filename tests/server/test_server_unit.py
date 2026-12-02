@@ -106,9 +106,10 @@ async def test_get_task_status_failed_unit():
         res = _unwrap(await stata_task_status(task_id))
         assert res["data"]["task_id"] == task_id
         assert res["data"]["status"] == "failed"
-        assert res["data"]["error"] == "test error"
-        assert res["data"]["error_details"]["message"] == "test error"
-        assert res["data"]["error_details"]["rc"] == 1
+        # One copy of the error, at the envelope level.
+        assert res["error"]["message"] == "test error"
+        assert res["error"]["rc"] == 1
+        assert "error_details" not in res["data"]
     finally:
         if task_id in _background_tasks:
             del _background_tasks[task_id]

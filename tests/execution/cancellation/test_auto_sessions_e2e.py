@@ -18,7 +18,7 @@ async def _collect_all(c: Client, expected: set[str], limit: float = 120.0) -> d
     while expected - set(finished) and time.monotonic() < deadline:
         res = await c.call("stata_task_status", task_id="all", wait=True, timeout=30, poll_interval=0.2)
         for row in res["data"]["tasks"]:
-            if row["status"] in {"done", "failed"}:
+            if row["status"] in {"done", "failed", "cancelled"}:
                 assert row["task_id"] not in finished, "a finished task was reported twice"
                 finished[row["task_id"]] = row
     assert expected <= set(finished), f"never finished: {expected - set(finished)}"
@@ -58,7 +58,7 @@ def test_auto_jobs_run_in_parallel_and_queue_at_the_cap(tmp_path):
 
         for r in jobs + [extra]:
             out = await c.status(r["data"]["task_id"])
-            assert "job" in str(out["data"]["result"])
+            assert "job" in out["data"]["stdout"]
 
     run_with_server(tmp_path, body, MCP_STATA_MAX_AUTO_SESSIONS="3")
 

@@ -52,7 +52,7 @@ class Client:
         deadline = time.monotonic() + limit
         while time.monotonic() < deadline:
             res = await self.status(task_id, wait=True, timeout=10, poll_interval=0.2)
-            if res["data"]["status"] in {"done", "failed"}:
+            if res["data"]["status"] in {"done", "failed", "cancelled"}:
                 return res
         raise AssertionError(f"task {task_id} did not finish within {limit}s")
 

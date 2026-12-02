@@ -56,9 +56,9 @@ async def test_error_visibility_background_e2e():
             break
         await asyncio.sleep(0.5)
 
-    status_data = status_res["data"]
-    assert status_data["status"] == "failed"
-    assert "already defined" in status_data["error"]
-    assert status_data["error_details"]["rc"] == 110
-    assert "error_tail" in status_data
-    assert "already defined" in status_data["error_tail"]
+    assert status_res["data"]["status"] == "failed"
+    error = status_res["error"]
+    assert "already defined" in error["message"]
+    assert error["rc"] == 110
+    # The failing command and its message, once, as plain text.
+    assert "already defined" in error["details"] and "{err}" not in error["details"]

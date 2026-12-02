@@ -235,7 +235,6 @@ def build_snapshot(
         snap["current_command"] = record.current_command
     if record.last_line and record.last_line != record.current_command:
         snap["last_output"] = record.last_line
-    snap["output_chars"] = record.output_chars
     if worker_alive is not None:
         snap["worker_alive"] = worker_alive
     if cpu_percent is not None:
@@ -254,7 +253,7 @@ def _classify(
     worker_alive: Optional[bool],
     cpu_percent: Optional[float],
 ) -> str:
-    if status in {"done", "failed", "queued", "cancelling"}:
+    if status in {"done", "failed", "cancelled", "queued", "cancelling"}:
         return status
     if worker_alive is False:
         return "worker_dead"
@@ -277,7 +276,7 @@ def _summary(status: str, snap: dict[str, Any]) -> str:
         parts.append(f"cpu {snap['worker_cpu_percent']:.0f}%")
     if snap.get("queued_behind"):
         parts.append(f"waiting for {snap['queued_behind']}")
-    if snap.get("current_command") and state not in {"done", "failed", "queued"}:
+    if snap.get("current_command") and state not in {"done", "failed", "cancelled", "queued"}:
         parts.append(f"now: {snap['current_command']}")
     return " · ".join(parts)
 

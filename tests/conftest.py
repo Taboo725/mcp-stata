@@ -12,6 +12,12 @@ if str(_TESTS_ROOT) not in sys.path:
 # that do not reply to history RPCs do not slow the suite.
 os.environ.setdefault("MCP_STATA_HISTORY_SNAPSHOT_TIMEOUT", "0.2")
 
+# Task records go to a throwaway directory, not the user's ~/.mcp-stata/tasks.
+if "MCP_STATA_TASK_DIR" not in os.environ:
+    import tempfile
+
+    os.environ["MCP_STATA_TASK_DIR"] = tempfile.mkdtemp(prefix="mcp_stata_test_tasks_")
+
 # Less filesystem churn when subprocesses import repeatedly (installer/bash wrappers).
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 

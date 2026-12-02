@@ -35,7 +35,7 @@ def test_break_interrupts_running_command(tmp_path, kind):
         assert final["data"]["status"] == "failed"
         # The SMCL echo of the Mata job contains "{ }": the failure must be the
         # break itself, not an output-rendering crash.
-        assert "list index out of range" not in str(final["data"]["error"])
+        assert "list index out of range" not in str(final.get("error"))
 
         t1 = time.monotonic()
         after = await c.call("stata_run", code='display "alive"')

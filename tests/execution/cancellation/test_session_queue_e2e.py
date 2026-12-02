@@ -44,7 +44,7 @@ def test_second_background_job_returns_at_once_as_queued(tmp_path):
         b_final = await c.wait_done(b_id)
         assert a_final["data"]["status"] == "done"
         assert b_final["data"]["status"] == "done"
-        assert "B done" in str(b_final["data"]["result"])
+        assert "B done" in b_final["data"]["stdout"]
         assert b_final["data"]["progress"]["queued_s"] >= 4
 
     run_with_server(tmp_path, body, MCP_STATA_STALL_SECONDS="1")
@@ -61,11 +61,11 @@ def test_cancelling_queued_job_leaves_running_job_alone(tmp_path):
 
         await c.call("stata_control", action="cancel", id=b_id)
         b_final = await c.wait_done(b_id, limit=20)
-        assert b_final["data"]["status"] == "failed"
+        assert b_final["data"]["status"] == "cancelled"
 
         a_final = await c.wait_done(a_id)
         assert a_final["data"]["status"] == "done", a_final["data"].get("error")
-        assert "A survived" in str(a_final["data"]["result"])
+        assert "A survived" in a_final["data"]["stdout"]
 
         # B was withdrawn, not merely abandoned: the session is idle again.
         t0 = time.monotonic()
@@ -90,7 +90,7 @@ def test_cancelling_running_job_lets_queued_job_run(tmp_path):
         b_final = await c.wait_done(b_id, limit=30)
         assert time.monotonic() - t0 < 15
         assert b_final["data"]["status"] == "done"
-        assert "B ran" in str(b_final["data"]["result"])
+        assert "B ran" in b_final["data"]["stdout"]
 
     run_with_server(tmp_path, body)
 
@@ -106,7 +106,7 @@ def test_sync_call_behind_busy_session_is_promoted_as_queued(tmp_path):
         assert res["data"]["progress"]["state"] == "queued"
         assert any("different session_id" in w for w in res["warnings"])
         final = await c.wait_done(res["data"]["task_id"])
-        assert "late" in str(final["data"]["result"])
+        assert "late" in final["data"]["stdout"]
 
     run_with_server(tmp_path, body, MCP_STATA_AUTO_BACKGROUND_AFTER="2")
 

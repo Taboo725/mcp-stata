@@ -14,6 +14,7 @@ import queue
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from mcp_stata.stata_client import StataClient
+from mcp_stata import task_store
 
 logger = logging.getLogger("mcp_stata.worker")
 
@@ -27,6 +28,8 @@ class StataWorker:
         # Ids of queued requests the parent withdrew before they started.
         self._cancelled_ids: set[str] = set()
         self._is_running = True
+        # Set when the server end of the pipe goes away without a "stop".
+        self.parent_lost = False
         self.profile_code: Optional[str] = None
         self.startup_do_file = startup_do_file
 
@@ -62,6 +65,7 @@ class StataWorker:
                     continue
             except (EOFError, ConnectionResetError, BrokenPipeError):
                 logger.debug("Worker listener pipe closed.")
+                self.parent_lost = self.parent_lost or self._is_running
                 self._is_running = False
                 break
             except Exception as e:
@@ -141,10 +145,10 @@ class StataWorker:
                 )
 
         async def notify_log(text: str):
-            self.conn.send({"event": "log", "id": msg_id, "text": text})
+            self._emit({"event": "log", "id": msg_id, "text": text})
 
         async def notify_progress(progress: float, total: Optional[float], message: Optional[str]):
-            self.conn.send({"event": "progress", "id": msg_id, "progress": progress, "total": total, "message": message})
+            self._emit({"event": "progress", "id": msg_id, "progress": progress, "total": total, "message": message})
 
         try:
             if msg_type == "run_command":
@@ -158,8 +162,8 @@ class StataWorker:
                     exclude_pattern=args.get("exclude_pattern"),
                     **args.get("options", {})
                 )
-                self.conn.send({"event": "result", "id": msg_id, "result": result.model_dump()})
-            
+                self._report_run(msg_id, args, result)
+
             elif msg_type == "run_do_file":
                 await run_profile()
                 result = await self.client.run_do_file_streaming(
@@ -171,7 +175,7 @@ class StataWorker:
                     exclude_pattern=args.get("exclude_pattern"),
                     **args.get("options", {})
                 )
-                self.conn.send({"event": "result", "id": msg_id, "result": result.model_dump()})
+                self._report_run(msg_id, args, result)
 
             elif msg_type == "set_profile":
                 self.profile_code = args.get("code")
@@ -323,6 +327,7 @@ class StataWorker:
 
         except Exception as e:
             logger.error(f"Error handling message {msg_type}: {e}")
+            task_store.finish(args.get("done_file"), status="failed", error=str(e), overwrite=False)
             self.conn.send({
                 "event": "error", 
                 "id": msg_id, 
@@ -330,9 +335,44 @@ class StataWorker:
                 "traceback": traceback.format_exc()
             })
 
+    def _report_run(self, msg_id: Any, args: Dict[str, Any], result: Any) -> None:
+        # Record the outcome on disk before replying: if the server died while
+        # this ran, the pipe is gone, and the file is all that tells its
+        # successor how the task ended.
+        task_store.finish(
+            args.get("done_file"),
+            status="done" if result.success else "failed",
+            rc=result.rc,
+            error=result.error.message if result.error else None,
+            overwrite=False,
+        )
+        self._emit({"event": "result", "id": msg_id, "result": result.model_dump()})
+
+    def _emit(self, payload: Dict[str, Any]) -> None:
+        """Send to the server, unless it is gone.
+
+        A server that died mid-run must not abort the run: Stata carries on,
+        its output still lands in the log, and the outcome file records how it
+        ended.
+        """
+        if self.parent_lost:
+            return
+        try:
+            self.conn.send(payload)
+        except (BrokenPipeError, ConnectionResetError, EOFError, OSError):
+            logger.debug("Server pipe closed; continuing without it.")
+            self.parent_lost = True
+
+
 def main(conn, startup_do_file: Optional[str] = None):
     worker = StataWorker(conn, startup_do_file=startup_do_file)
     worker.run()
+    if worker.parent_lost:
+        # Orphaned by a server that died: the command in flight has finished
+        # and recorded its outcome. Leave at once -- a normal interpreter
+        # shutdown can block on the embedded Stata runtime, and a lingering
+        # worker holds a Stata licence seat.
+        os._exit(0)
 
 if __name__ == "__main__":
     # This entry point is used when the process is started via multiprocessing

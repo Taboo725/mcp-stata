@@ -51,7 +51,7 @@ def test_mixed_workload(tmp_path):
         while ids - set(finished) and time.monotonic() < deadline:
             res = await c.call("stata_task_status", task_id="all", wait=True, timeout=20, poll_interval=0.2)
             for row in res["data"]["tasks"]:
-                if row["status"] in {"done", "failed"}:
+                if row["status"] in {"done", "failed", "cancelled"}:
                     assert row["task_id"] not in finished, "reported twice"
                     finished[row["task_id"]] = row
         assert ids <= set(finished), f"unaccounted: {ids - set(finished)}"
@@ -60,11 +60,11 @@ def test_mixed_workload(tmp_path):
         assert "exited unexpectedly" in finished[long["data"]["task_id"]]["error"]
         assert finished[steps["data"]["task_id"]]["status"] == "done"
         assert finished[bad["data"]["task_id"]]["status"] == "failed"
-        assert finished[queued["data"]["task_id"]]["status"] == "failed"
+        assert finished[queued["data"]["task_id"]]["status"] == "cancelled"
 
         steps_final = await c.status(steps["data"]["task_id"])
         assert steps_final["data"]["progress"]["lines_done"] == steps_final["data"]["progress"]["lines_total"]
-        assert "step 11" in str(steps_final["data"]["result"])
+        assert "step 11" in steps_final["data"]["stdout"]
 
         # The default session never noticed any of it.
         check = await c.call("stata_run", code='display "obs=" _N')

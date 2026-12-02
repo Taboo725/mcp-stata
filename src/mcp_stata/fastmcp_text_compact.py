@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Sequence
 from itertools import chain
@@ -15,6 +16,36 @@ _PATCH_ATTR = "_mcp_stata_compact_tool_text_patch"
 _PATCH_CONVERT_RESULT_ATTR = "_mcp_stata_convert_result_patch"
 
 STRUCTURED_COMPANION_ENV = "MCP_STATA_STRUCTURED_COMPANION_TEXT"
+
+_ENVELOPE_KEYS = {"tool", "success"}
+_ENVELOPE_LISTS = ("artifacts", "warnings", "next_actions")
+
+
+def prune_envelope(payload: Any) -> Any:
+    """Drop empty slots from a ToolEnvelope-shaped dict (also inside ``{"result": ...}``).
+
+    Every call used to carry ``"stderr": null``, ``"smcl_output": null``,
+    ``"warnings": []`` and the like -- the model reads all of it, every time.
+    Only the envelope, its ``error``/``log`` and the first level of ``data`` are
+    pruned: deeper ``None`` values can be data (a missing observation).
+    Every field removed has a default, so the payload still validates against
+    the advertised output schema.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    if not _ENVELOPE_KEYS <= payload.keys():
+        inner = payload.get("result")
+        return {**payload, "result": prune_envelope(inner)} if isinstance(inner, dict) else payload
+    pruned = {k: v for k, v in payload.items() if v is not None}
+    for key in _ENVELOPE_LISTS:
+        if pruned.get(key) == []:
+            del pruned[key]
+    for key in ("error", "log", "data"):
+        if isinstance(pruned.get(key), dict):
+            pruned[key] = {k: v for k, v in pruned[key].items() if v is not None}
+    if pruned.get("log") == {}:
+        del pruned["log"]
+    return pruned
 
 
 def _structured_companion_mode() -> str:
@@ -66,7 +97,8 @@ def install_compact_fastmcp_tool_text() -> None:
             )
 
         if not isinstance(result, str):
-            result = pydantic_core.to_json(result, fallback=str).decode()
+            plain = pydantic_core.to_jsonable_python(result, fallback=str)
+            result = json.dumps(prune_envelope(plain), ensure_ascii=False, separators=(",", ":"))
 
         return [TextContent(type="text", text=result)]
 
@@ -80,6 +112,8 @@ def install_compact_fastmcp_tool_text() -> None:
 
     def convert_result(self: FuncMetadata, result: Any) -> Any:
         converted = _original_convert_result(self, result)
+        if isinstance(converted, tuple) and len(converted) == 2:
+            converted = (converted[0], prune_envelope(converted[1]))
         if _structured_companion_mode() == "compact":
             return converted
         if isinstance(converted, tuple) and len(converted) == 2:

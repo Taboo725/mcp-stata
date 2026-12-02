@@ -118,7 +118,7 @@ async def test_server_background_consolidated(client):
     # Test wait in status
     cmd_result = await wait_for_task_result(cmd_resp["data"]["task_id"])
     assert cmd_result["data"]["status"] == "done"
-    assert cmd_result["data"].get("result")
+    assert "7" in cmd_result["data"]["stdout"]
 
 
 async def test_stata_control_consolidated(client):

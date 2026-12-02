@@ -35,14 +35,14 @@ def test_progress_moves_and_stalls_are_diagnosed(tmp_path):
         while time.monotonic() < deadline:
             res = await c.status(task_id)
             snaps.append(res["data"]["progress"])
-            if res["data"]["status"] in {"done", "failed"}:
+            if res["data"]["status"] in {"done", "failed", "cancelled"}:
                 final = res
                 break
             await anyio.sleep(0.8)
         else:
             raise AssertionError("do-file never finished")
 
-        running = [s for s in snaps if s["state"] not in {"done", "failed"}]
+        running = [s for s in snaps if s["state"] not in {"done", "failed", "cancelled"}]
         done_counts = sorted({s.get("lines_done") for s in running if s.get("lines_done") is not None})
         assert len(done_counts) >= 3, f"progress never advanced: {done_counts}"
         assert all(s.get("lines_total", 0) >= 16 for s in running if "lines_total" in s)
@@ -61,7 +61,7 @@ def test_progress_moves_and_stalls_are_diagnosed(tmp_path):
 
         assert final["data"]["status"] == "done"
         assert final["data"]["progress"]["state"] == "done"
-        assert "the end" in str(final["data"]["result"])
+        assert "the end" in final["data"]["stdout"]
 
     run_with_server(tmp_path, body, MCP_STATA_STALL_SECONDS="3")
 
@@ -92,7 +92,7 @@ def test_cancelling_promoted_task_frees_the_session(tmp_path):
         task_id = slow["data"]["task_id"]
         await c.call("stata_control", action="cancel", id=task_id)
         final = await c.wait_done(task_id, limit=30)
-        assert final["data"]["status"] == "failed"
+        assert final["data"]["status"] == "cancelled"
         t0 = time.monotonic()
         after = await c.call("stata_run", code='display "after cancel"')
         assert "after cancel" in str(after)
@@ -113,7 +113,7 @@ def test_killed_worker_fails_the_task_instead_of_hanging(tmp_path):
         final = await c.wait_done(task_id, limit=30)
         assert time.monotonic() - t0 < 15
         assert final["data"]["status"] == "failed"
-        assert "exited unexpectedly" in final["data"]["error"]
+        assert "exited unexpectedly" in final["error"]["message"]
 
         again = await c.call("stata_run", code='display "rebuilt"', session_id="victim")
         assert "rebuilt" in str(again)
@@ -129,7 +129,7 @@ def test_stopping_session_fails_its_running_task(tmp_path):
         await c.call("stata_manage_session", action="stop", session_id="doomed")
         final = await c.wait_done(task_id, limit=30)
         assert final["data"]["status"] == "failed"
-        assert "stopped" in final["data"]["error"]
+        assert "stopped" in final["error"]["message"]
 
         default = await c.call("stata_run", code='display "default fine"')
         assert "default fine" in str(default)
