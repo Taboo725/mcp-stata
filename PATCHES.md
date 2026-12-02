@@ -25,6 +25,8 @@ Keeping the series linear and each commit small is what makes
 | 14 | `feat(server): live progress, stall diagnosis and auto-background for long runs` | `src/mcp_stata/server.py` (+1 new module, +2 new test files) |
 | 15 | `feat(sessions): show queued work and cancel it without breaking the job ahead` | `src/mcp_stata/sessions.py`, `worker.py`, `server.py`, `task_progress.py`, `models.py` (+2 new test files) |
 | 16 | `feat(server): session_id="auto" for parallel jobs, and an all-tasks view` | `src/mcp_stata/server.py` (+3 new test files) |
+| 17 | `fix(sessions): spawn workers from a module-level target so they notice a dead server` | `src/mcp_stata/sessions.py` |
+| 18 | `feat(server): survive server restarts, compact every result, run do-file sections` | `src/mcp_stata/server.py`, `worker.py`, `models.py`, `fastmcp_text_compact.py`, `task_progress.py` (+2 new modules, +5 new test files) |
 
 ## 1. Worker spawn deadlocks on the stdio stdin pipe (Windows)
 
@@ -371,6 +373,106 @@ main loop change; the rest is additive.
 
 **Conflict risk.** Low. New helpers plus a few lines at the top of `stata_run`
 and `stata_task_status`.
+
+## 17. Orphaned workers never exited
+
+**Symptom.** Kill the server while a job runs (a host dropping the connection
+does this) and the job finishes -- but its worker lives on, idle, holding a
+Stata licence seat until someone kills it by hand.
+
+**Cause.** `Process(target=self._run_worker, ...)` pickles the bound method,
+which pickles the whole `StataSession` -- `_parent_conn` included -- into the
+child. Each worker held both ends of its own pipe, so it never saw EOF, and a
+send to the dead server succeeded into the void.
+
+**Fix.** A module-level `_run_worker`. With EOF now arriving, the worker's
+sends must tolerate it (in patch 18, `worker.py`): `_emit` drops messages once the server is gone (the
+output is still in the log), and an orphaned worker leaves via `os._exit(0)`
+after its command, since interpreter shutdown can block on the embedded Stata
+runtime.
+
+**Conflict risk.** Low. One line in `StataSession.__init__` and the target
+moved to module level.
+
+## 18. A server restart lost every task
+
+**Symptom.** After a host reconnect, `stata_task_status` returned `not_found`
+for a job that had in fact finished; there was no way to tell done from failed
+from killed. Separately, a cold Stata start could exceed the host's 30s connect
+timeout, because `main()` started the default session before serving.
+
+**Fix.**
+
+- `task_store.py` keeps `<id>.json` (who started what, worker pid, log path) and
+  `<id>.done` (status, rc, error) under `~/.mcp-stata/tasks`
+  (`MCP_STATA_TASK_DIR`; pruned after 7 days). The **worker** writes `.done` the
+  moment Stata returns, before replying over a pipe that may be gone; the server
+  overwrites it with outcomes only it sees (cancellation).
+- A task unknown in memory is answered from disk: its recorded outcome, else
+  `orphaned` (its worker still runs it; `wait=True` follows it to the end) or
+  `killed_on_restart` (the worker died with the server -- what the Python MCP
+  SDK's Job Object does on Windows). `task_id="all"` lists orphans too.
+- The default session starts in a FastMCP lifespan task, so the handshake no
+  longer waits for Stata; the first call on `default` does, if it must.
+- `cancelled` is its own status instead of `failed` + "Operation cancelled".
+
+**Measured.** Server killed mid-job, new server started: `not_found` →
+`orphaned`, then `done` with rc 0 and the log tail; the worker exits.
+
+**Conflict risk.** Low-medium. New module; `main()` loses its `asyncio.run`;
+`stata_task_status` is restructured around `BackgroundTask.status`.
+
+## 18, continued: every result repeated itself
+
+**Symptom.** A failed do-file returned the same log text three or four times
+(`stdout`, `stderr`, `error.details`, and in task results `result.data.stdout`,
+`error_details`, `error_tail`, `log.tail`); `error.details` was raw SMCL. Every
+call carried `"Command risk categories: data-mutating."`, generic
+`next_actions` and a dozen `null`s. `include "00_setup.do"` echoed the whole
+setup file into every run, so the head of the truncation window was setup and
+the results in the middle were cut.
+
+**Fix.**
+
+- `stderr` is kept only when it differs from `error.details` and `stdout`;
+  `error.details` is the failing command, its message and `r(...)` as plain text
+  (≤12 lines); `error.command`/`log_path` are dropped when they repeat the
+  envelope.
+- A finished task's status is the command's envelope, flattened: one copy.
+  A running task's status is `task_id`, `status`, `progress` and stall advice;
+  follow-up instructions are given once, when the task starts.
+- `prune_envelope` drops `None` slots and empty `warnings`/`next_actions`/
+  `artifacts` on the wire (envelope, `error`, `log` and first level of `data`
+  only: deeper `None` can be a missing value).
+- Risk warnings only for destructive, package-installing and external-URL code.
+- Do-files run with `include` rewritten to `quietly include`, line for line
+  (`echo_includes=True` restores the echo); the user's path is restored in the
+  response.
+- Truncation keeps 1/5 head, 4/5 tail and names `filter_pattern` as the way
+  in; `next_actions` mentions it only when output was actually cut.
+
+**Conflict risk.** Medium. `_command_data`/`_command_result_envelope` are
+rewritten; the wire pruning lives in the already-patched companion-text module.
+
+## 18, continued: long jobs and late errors were expensive
+
+**Symptom.** A 55-minute job took twenty-odd `stata_task_status` calls (the
+wait cap was 120s). An error at the end of a long do-file surfaced only after
+minutes of rerunning everything before it.
+
+**Fix.**
+
+- `MCP_STATA_TASK_WAIT_MAX` defaults to 1800s; the caller's `timeout` decides.
+- `stata_run` returns `done_file`: the host can wait for it with its own
+  background command -- no context spent while waiting -- then fetch the result
+  once.
+- `stata_run(is_file=True, section=...)` runs lines (`"120-180"`) or a `**#`
+  bookmark (with its sub-bookmarks) after the file's setup lines (`include`,
+  `global`, `local`, `cd`, `set`, `version`, ... and their `///`
+  continuations); `command` in the result says what ran.
+- The path-allowlist error names the path and both remedies.
+
+**Conflict risk.** Low. New module plus parameter plumbing in `stata_run`.
 
 ## What is *not* worth doing
 
