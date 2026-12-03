@@ -58,6 +58,8 @@ from contextlib import asynccontextmanager
 
 
 
+_IMPORTED_AT = time.monotonic()
+
 # Configure logging
 logger = logging.getLogger("mcp-stata")
 payload_logger = logging.getLogger("mcp-stata.payloads")
@@ -111,7 +113,8 @@ def setup_logging():
     for name, item in logging.root.manager.loggerDict.items():
         if not isinstance(item, logging.Logger):
             continue
-        item.handlers = []
+        # Our own modules keep a handler; third-party loggers go quiet.
+        item.handlers = [app_handler] if name.startswith("mcp_stata") else []
         item.propagate = False
         if item.level == logging.NOTSET:
             item.setLevel(getattr(logging, log_level, logging.DEBUG))
@@ -155,6 +158,8 @@ async def _warm_default_session(_app: FastMCP):
     Now the handshake completes at once; the first call on ``default`` waits
     for the session if it is still starting.
     """
+    logger.info("MCP serving %.2fs after server import", time.monotonic() - _IMPORTED_AT)
+
     async def _start() -> None:
         try:
             await session_manager.start()
@@ -1584,6 +1589,10 @@ async def stata_control(
         return _envelope_legacy_json(envelope) if as_json else envelope
 
 
+# `clear all` also closes postfiles and file handles; the server's own logs stay open.
+_FRESH_RESET = "capture postutil clear\nclear all"
+
+
 @mcp.tool(structured_output=True)
 @log_call
 async def stata_run(
@@ -1605,6 +1614,7 @@ async def stata_run(
     allow_unsafe_paths: bool = False,
     section: Optional[str] = None,
     echo_includes: bool = False,
+    fresh: bool = False,
 ) -> ToolEnvelope | str:
     """Executes Stata code or a .do file.
 
@@ -1659,6 +1669,9 @@ async def stata_run(
         echo_includes: Do-files only. Echo the contents of `include`d files. Off by default:
             includes run as `quietly include`, so setup files do not flood the output
             (their errors still show).
+        fresh: Reset the session first (`clear all`, which also closes postfiles and
+            open file handles), so state left by an earlier failed run, such as
+            "postfile R already exists", cannot break this one.
 
     Returns:
         For sync calls: The execution output. Long output keeps a short head and a long
@@ -1843,6 +1856,8 @@ async def stata_run(
         stata_session = await _open_session()
         task_info.worker_session = stata_session
         task_store.save(task_id, session_id=session_id, worker_pid=_task_worker(task_info)[1])
+        if fresh:
+            await stata_session.call("run_command", {"code": _FRESH_RESET, "options": {"echo": False}})
         method = "run_do_file" if is_file else "run_command"
         params = {
             "path" if is_file else "code": prepared.path if prepared is not None else code,

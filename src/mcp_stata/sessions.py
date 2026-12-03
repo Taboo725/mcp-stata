@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+import time
 import uuid
 import logging
 import asyncio
@@ -48,6 +49,7 @@ class StataSession:
     def __init__(self, session_id: str, startup_do_file: Optional[str] = None):
         self.id = session_id
         self.status = "starting"
+        self._started = time.monotonic()
         self.created_at = datetime.now(timezone.utc).isoformat()
         self.pid: Optional[int] = None
         self.profile_code: Optional[str] = None
@@ -126,7 +128,7 @@ class StataSession:
         if event == "ready":
             self.pid = msg.get("pid")
             self.status = "running"
-            logger.info(f"Session {self.id} ready (PID: {self.pid})")
+            logger.info(f"Session {self.id} ready in {time.monotonic() - self._started:.1f}s (PID: {self.pid})")
         
         elif event == "log":
             for cb in list(self._log_listeners.get(msg_id, ())):

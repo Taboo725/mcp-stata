@@ -474,6 +474,36 @@ minutes of rerunning everything before it.
 
 **Conflict risk.** Low. New module plus parameter plumbing in `stata_run`.
 
+## 19. The 30s connect timeout came from the launcher, not Stata
+
+**Symptom.** On session resume the host gave up after 30s
+(`CONNECT_TIMEOUT`) and the session had no Stata tools; the server came up a
+little later. A failed run also left state behind (an open `postfile` gave
+"postfile R already exists" on the next run).
+
+**Measured.** Handshake (`initialize` + `tools/list`) from the local checkout:
+0.9s; the default session reports ready 1.4s later. The same handshake through
+`uvx --from git+https://...@mine ... mcp-stata`: 37.5s cold, 5.2s warm --
+uvx refetches the branch and rebuilds its environment whenever the ref moved
+(`--refresh` forces that every time). Patch 18 already keeps Stata off the
+handshake path.
+
+**Fix.**
+
+- Launch an installed tool instead of `uvx --from git+...`: `uv tool install
+  --from git+https://github.com/Taboo725/mcp-stata@mine --with "mcp[cli]<2"
+  mcp-stata`, then register the command `mcp-stata`. To update, run
+  `uv tool upgrade mcp-stata`, outside the host's start-up window.
+- Start-up timings in the log: `MCP serving X s after server import` and
+  `Session <id> ready in Y s`. `setup_logging` used to mute every
+  `mcp_stata.*` logger, session logs included; our own modules now keep a
+  handler (3 more lines per start).
+- `stata_run(fresh=True)` runs `capture postutil clear` + `clear all` first.
+  `clear all` also closes postfiles and file handles. Logs are left alone: the
+  server captures output through its own named logs.
+
+**Conflict risk.** Low. One parameter in `stata_run`, two log lines.
+
 ## What is *not* worth doing
 
 Measured and rejected, so it does not get re-proposed:

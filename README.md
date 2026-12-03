@@ -88,6 +88,15 @@ uvx --refresh --refresh-package mcp-stata --from mcp-stata@latest mcp-stata
 
 `uvx` is an alias for `uv tool run` and runs the tool in an isolated, cached environment.
 
+`uvx` may re-resolve, and with `--refresh` always re-resolves, the package on every launch, which can exceed a host's
+connect timeout (Claude Code allows 30s). If the server times out on start, install it once and launch the binary:
+
+```bash
+uv tool install mcp-stata      # update later with: uv tool upgrade mcp-stata
+```
+
+then use `"command": "mcp-stata"` with no `args` in the configs below.
+
 ## Configuration
 
 This server attempts to automatically discover your Stata installation (supporting standard paths and StataNow).
