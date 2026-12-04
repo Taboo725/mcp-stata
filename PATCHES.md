@@ -27,6 +27,8 @@ Keeping the series linear and each commit small is what makes
 | 16 | `feat(server): session_id="auto" for parallel jobs, and an all-tasks view` | `src/mcp_stata/server.py` (+3 new test files) |
 | 17 | `fix(sessions): spawn workers from a module-level target so they notice a dead server` | `src/mcp_stata/sessions.py` |
 | 18 | `feat(server): survive server restarts, compact every result, run do-file sections` | `src/mcp_stata/server.py`, `worker.py`, `models.py`, `fastmcp_text_compact.py`, `task_progress.py` (+2 new modules, +5 new test files) |
+| 19 | `feat(server): stata_run fresh=True, start-up timings, faster launch docs` | `src/mcp_stata/server.py`, `sessions.py`, `README.md` (+1 new test file) |
+| 20 | `fix(client): report a do-file's own exit status, not an error capture swallowed` | `src/mcp_stata/stata_client.py`, `server.py`, `tests/server/test_output_compaction_unit.py` (+1 new test file) |
 
 ## 1. Worker spawn deadlocks on the stdio stdin pipe (Windows)
 
@@ -503,6 +505,43 @@ handshake path.
   server captures output through its own named logs.
 
 **Conflict risk.** Low. One parameter in `stata_run`, two log lines.
+
+## 20. A swallowed error failed the run; agents never found long-job support
+
+**Symptom.** From a two-hour project session:
+
+- A do-file that ran to `end of do-file` came back `success: false, rc: 111`
+  because a `cap noi di _b[1.rep78]` near the end failed.
+- Long output kept a head of `global`/`local` echoes and cut the results.
+- The agent ran pipelines and a parallel 1-hour job through batch mode
+  (`StataMP-64.exe /e do`), not knowing that `background` + `done_file` and
+  `session_id="auto"` (patches 16, 18) already cover both.
+
+**Cause.** A single-line run (a `do "file"` is one line) read its rc from
+`c(rc)`, which is `_rc`: only `capture` sets it, so it keeps the last swallowed
+error. Long-job and parallel usage was documented only deep in `stata_run`'s
+argument text, which hosts that defer tool schemas may never load, and the
+server sent no `instructions`.
+
+**Fix.**
+
+- pystata raises on a non-zero rc, so a run that returns has rc 0 (streaming
+  and sync paths). `_get_rc_from_scalar` lost its last caller and is gone.
+- Output over the 5000-character budget first drops echoed commands that
+  printed nothing (with their `>` continuations), and says how many; then
+  the usual head/tail cut applies.
+- `FastMCP(instructions=...)`: five lines on long jobs, pipelines (one master
+  do-file), parallel work and long output, sent once at connect. One sentence
+  in `stata_manage_session` points to `session_id="auto"`.
+
+**Rejected.** A `files=[...]` queue (a master do-file already is one, and
+stops on the first error), routing `background=True` to another session (jobs
+often need the data loaded in `default`), and Stata version / core count in
+every result (`stata_manage_session(action="detect")` gives the version;
+`display c(processors)` the rest, when it matters).
+
+**Conflict risk.** Low. Two short edits in `stata_client.py`; one helper and
+the `FastMCP` call in `server.py`.
 
 ## What is *not* worth doing
 

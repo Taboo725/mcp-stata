@@ -72,3 +72,35 @@ def test_prune_envelope_drops_empty_slots_but_not_data():
         "log": {"path": "a.log"},
     }}
     assert prune_envelope({"not": "an envelope", "x": None}) == {"not": "an envelope", "x": None}
+
+
+def test_long_output_drops_echoes_that_printed_nothing():
+    setup = "".join(f". global path{i} \"D:/project/data/folder{i}\"\n" for i in range(120))
+    stdout = (
+        setup
+        + ". local controls x1 x2 ///\n> x3\n\n"
+        + '. di as res "beta=0.42"\nbeta=0.42\n'
+        + ". reg y x\n" + "table row\n" * 300
+    )
+    envelope = _command_result_envelope("stata_run", "default", _failure(stdout))
+    out = envelope.data["stdout"]
+    assert "global path" not in out and "local controls" not in out and "> x3" not in out
+    assert out.startswith("[121 echoed commands that printed nothing omitted")
+    assert '. di as res "beta=0.42"\nbeta=0.42' in out
+    assert ". reg y x" in out
+
+
+def test_short_output_keeps_every_echo():
+    stdout = ". global a 1\n. global b 2\n. di 3\n3"
+    envelope = _command_result_envelope("stata_run", "default", _failure(stdout))
+    assert envelope.data["stdout"] == stdout
+
+
+def test_smcl_echoes_and_blank_tag_lines_count_as_silent():
+    from mcp_stata.server import _drop_silent_echo
+
+    text = "{com}. global a 1\n{txt}\n{com}. di 3\n{res}3\n{txt}"
+    assert _drop_silent_echo(text) == (
+        "[1 echoed commands that printed nothing omitted; the log has them]\n"
+        "{com}. di 3\n{res}3\n{txt}"
+    )

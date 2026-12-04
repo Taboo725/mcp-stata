@@ -841,21 +841,13 @@ class StataClient:
                                     if not is_multi_line:
                                         logger.debug("running Stata natively echo=%s", echo)
                                         self._hold_name_stream = f"mcp_hold_{uuid.uuid4().hex[:8]}"
-                                        # Reset RC to 0 before running
-                                        self._run_internal("scalar _mcp_rc = 0", echo=False)
                                         ret = self.stata.run(command, echo=echo)
-                                        # Use _rc if we were in a capture, but here we are native.
-                                        # Stata sets c(rc) to the return code of the last command.
-                                        self._run_internal(f"scalar _mcp_rc = c(rc)", echo=False)
+                                        # pystata raises on a non-zero rc, so reaching here
+                                        # means success. Not c(rc): that is _rc, which still
+                                        # holds the last error a `capture` swallowed.
+                                        rc = 0
                                         self._run_internal(f"capture _return hold {self._hold_name_stream}", echo=False)
                                         self._run_internal(f"capture quietly log flush {smcl_log_name}", echo=False)
-                                        
-                                        # Retrieve RC via SFI
-                                        try:
-                                            rc_val = Scalar.getValue("_mcp_rc")
-                                            rc = int(float(rc_val)) if rc_val is not None else 0
-                                        except:
-                                            rc = 0
                                     else:
                                         # Optimization: Combined bundle for streaming too.
                                         # Consolidates hold and potentially flush into one call.
@@ -2492,27 +2484,6 @@ class StataClient:
 
         return _GRAPH_REWRITE_RE.sub(repl, code)
 
-    def _get_rc_from_scalar(self, Scalar=None) -> int:
-        """Safely get return code using sfi.Scalar access to c(rc)."""
-        if Scalar is None:
-            from sfi import Scalar
-        try:
-            # c(rc) is the built-in system constant for the last return code.
-            # Accessing it via Scalar.getValue is direct and does not reset it.
-            rc_val = Scalar.getValue("c(rc)")
-            if rc_val is None:
-                return 0
-            return int(float(rc_val))
-        except Exception:
-            # Fallback to macro if Scalar fails
-            try:
-                from sfi import Macro
-                self.stata.run("global _mcp_last_rc = _rc", echo=False)
-                rc_str = Macro.getGlobal("_mcp_last_rc")
-                return int(float(rc_str)) if rc_str else 0
-            except Exception:
-                return -1
-
     def _parse_rc_from_text(self, text: str) -> Optional[int]:
         """Parse return code from plain text using structural patterns."""
         if not text:
@@ -2988,9 +2959,10 @@ class StataClient:
                         self._hold_name = f"mcp_hold_{uuid.uuid4().hex[:12]}"
 
                         # Execute directly to preserve native echo in SMCL logs.
-                        # Capture RC immediately via c(rc) before any maintenance commands.
+                        # pystata raises on a non-zero rc, so reaching the next line
+                        # means success; c(rc) would report an error `capture` swallowed.
                         self.stata.run(code, echo=echo)
-                        rc = self._get_rc_from_scalar(Scalar)
+                        rc = 0
 
                         # Preserve results for later restoration
                         self.stata.run(f"capture _return hold {self._hold_name}", echo=False)

@@ -174,7 +174,20 @@ async def _warm_default_session(_app: FastMCP):
 
 
 # Initialize FastMCP
-mcp = FastMCP("mcp-stata", lifespan=_warm_default_session)
+SERVER_INSTRUCTIONS = """\
+Stata through stata_run. Use it for long jobs and pipelines too, rather than batch mode:
+- Long job: stata_run(..., background=True) returns a task_id and a done_file. Wait for the
+  done_file with the host's own background command (no polling), then call
+  stata_task_status(task_id) once for rc and output.
+- Pipeline of do-files: put them in one master do-file (`do 25_build.do`, `do 36_main.do`, ...)
+  and run that in the background; Stata stops at the first error.
+- Work in parallel with a running job: stata_run(..., session_id="auto") runs on a separate
+  Stata process (up to 3 by default) and leaves "default" alone. Auto sessions start empty, so load data in
+  the job.
+- Long output: pass filter_pattern=, or search the log with stata_read_log(query=...).
+"""
+
+mcp = FastMCP("mcp-stata", instructions=SERVER_INSTRUCTIONS, lifespan=_warm_default_session)
 # Set version on the underlying server to expose it in InitializeResult
 mcp._mcp_server.version = SERVER_VERSION
 install_compact_fastmcp_tool_text()
@@ -313,8 +326,10 @@ async def stata_manage_session(
     """Manage Stata sessions (create, stop, list, profile, UI channel, detect).
     
     This tool allows for orchestration of multiple Stata sessions, including their
-    lifecycle management and configuration.
-    
+    lifecycle management and configuration. Sessions are separate Stata processes and
+    run in parallel; to run a job beside "default" you need not create one here, just
+    call stata_run(session_id="auto").
+
     Args:
         action: The management action to perform:
             - "create": Initializes a new Stata session.
@@ -1101,6 +1116,43 @@ def _truncate_text(
     )
 
 
+_STDOUT_LIMIT = 5000
+_ECHO_RE = re.compile(r"^(?:\{com\})?\. ")
+_ECHO_CONT_RE = re.compile(r"^(?:\{com\})?> ")
+_SMCL_TAG_RE = re.compile(r"\{[^{}]*\}")
+
+
+def _drop_silent_echo(text: str) -> str:
+    """Drop echoed commands that printed nothing (``global``, ``local``, ``set``, comments).
+
+    In a long run they fill the head of the output with setup and push the
+    results out of the window; the log keeps them.
+    """
+    lines = text.splitlines()
+    kept: list[str] = []
+    dropped = i = 0
+    while i < len(lines):
+        if not _ECHO_RE.match(lines[i]):
+            kept.append(lines[i])
+            i += 1
+            continue
+        end = i + 1
+        while end < len(lines) and _ECHO_CONT_RE.match(lines[end]):
+            end += 1
+        nxt = end
+        while nxt < len(lines) and not _SMCL_TAG_RE.sub("", lines[nxt]).strip():
+            nxt += 1
+        if nxt < len(lines) and _ECHO_RE.match(lines[nxt]):
+            dropped += 1
+            i = nxt
+        else:
+            kept.extend(lines[i:end])
+            i = end
+    if not dropped:
+        return text
+    return f"[{dropped} echoed commands that printed nothing omitted; the log has them]\n" + "\n".join(kept)
+
+
 _RC_LINE_RE = re.compile(r"^r\(\d+\);$")
 _ERROR_EXCERPT_LINES = 12
 
@@ -1127,14 +1179,18 @@ def _command_data(result: CommandResponse) -> dict[str, Any]:
 
     Execution paths put the error context in ``stderr`` as well as in
     ``error.details``, and both repeat what ``stdout`` holds; keep ``stderr``
-    only when it says something the others do not. The output keeps a short
+    only when it says something the others do not. Output too long to return
+    first loses the echoes of commands that printed nothing, then keeps a short
     head (the echoed command) and spends the rest on the tail, where results
     and errors land.
     """
+    stdout = result.stdout
+    if stdout and len(stdout) > _STDOUT_LIMIT:
+        stdout = _drop_silent_echo(stdout)
     data: dict[str, Any] = {
         "command": result.command,
         "rc": result.rc,
-        "stdout": _truncate_text(result.stdout, hint=OUTPUT_HINT, head_share=0.2),
+        "stdout": _truncate_text(stdout, limit=_STDOUT_LIMIT, hint=OUTPUT_HINT, head_share=0.2),
     }
     stderr = result.stderr
     duplicate = stderr and (
