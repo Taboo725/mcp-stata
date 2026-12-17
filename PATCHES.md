@@ -29,6 +29,7 @@ Keeping the series linear and each commit small is what makes
 | 18 | `feat(server): survive server restarts, compact every result, run do-file sections` | `src/mcp_stata/server.py`, `worker.py`, `models.py`, `fastmcp_text_compact.py`, `task_progress.py` (+2 new modules, +5 new test files) |
 | 19 | `feat(server): stata_run fresh=True, start-up timings, faster launch docs` | `src/mcp_stata/server.py`, `sessions.py`, `README.md` (+1 new test file) |
 | 20 | `fix(client): report a do-file's own exit status, not an error capture swallowed` | `src/mcp_stata/stata_client.py`, `server.py`, `tests/server/test_output_compaction_unit.py` (+1 new test file) |
+| 21 | `feat: mcp-stata-wait for long jobs, core toolset, dataset line` | `src/mcp_stata/server.py`, `task_store.py`, `worker.py`, `models.py`, `pyproject.toml`, `README.md`, two existing e2e tests (+1 new module, +2 new test files) |
 
 ## 1. Worker spawn deadlocks on the stdio stdin pipe (Windows)
 
@@ -542,6 +543,60 @@ every result (`stata_manage_session(action="detect")` gives the version;
 
 **Conflict risk.** Low. Two short edits in `stata_client.py`; one helper and
 the `FastMCP` call in `server.py`.
+
+## 21. Agents still chose batch mode for long jobs
+
+**Symptom.** From another project session (host: Antigravity, tools lazily
+loaded): the agent ran thirty-odd 3-15 minute do-files through
+`StataMP-64.exe /e do`. Its reasons:
+
+- `done_file` meant three steps: `stata_run(background=True)`, a shell loop
+  waiting for the file, then `stata_task_status`. Batch is one background
+  command that wakes the agent on exit. Many hosts also forbid shell `sleep`,
+  so the wait loop could not even be written.
+- Twenty tool names and no schemas: using the server first meant reading
+  several schema files.
+- Nothing pointed out where the server beats batch: data stays in memory.
+
+**Fix.**
+
+- `mcp-stata-wait <task_id>` (new console script, `wait.py`) blocks on the
+  outcome file and prints the finished task's result as plain text: a
+  `status · elapsed · rc · session` header, the output, the error, and the
+  log path. Exit status is 0 if the task succeeded, 1 if it failed, was
+  cancelled or was killed, and 2 if the task is unknown. `stata_run` returns it as
+  `wait_cmd` in place of `done_file`. It polls the file from Python, so no
+  shell `sleep` is involved, and imports neither the server nor Stata.
+- The server's final outcome file now carries the finished
+  `stata_task_status` envelope (`task_store.finish(result=...)`). The waiter
+  prints it, so its output is the same as a status call's. A task that
+  finished before a server restart now returns its full result instead of
+  "the output is only in the log". With no server left to format it, the
+  waiter falls back to the log's tail.
+- By default the server advertises 11 tools. `MCP_STATA_TOOLS=research`,
+  `tests` or `all` adds the research toolkit (5) and the statest tools (4).
+  None of the plugin's skills or agents use them.
+- `data.dataset` (`"census.dta: 4,173,655 obs, 52 vars"`) is included when the
+  file or row count in memory changed since the session's last result. That
+  covers a `use`, `merge`, `keep if` or `clear`, but not a `generate`. The
+  worker reads it through `sfi` without running a Stata command.
+- Instructions rewritten to lead with what batch cannot do: keeping data in
+  memory and rerunning a `section`. Every call is written with its argument
+  names, so a host that defers schemas can make it without reading one.
+- Output no longer ends with blank lines and Stata's empty `.` prompt.
+
+**Measured.** A long job now takes 2 steps instead of 3, the wait costs no
+context, and a host that bans `sleep` can still do it. The tool list is down
+from 20 names to 11.
+
+**Rejected.** A `log_path=` parameter on `stata_run`: a `log using ...,
+text` inside the do-file already writes the project's own log next to the
+server's named log, and `stata_read_log` reads the running log. A file
+watcher (`watchdog`, `ReadDirectoryChangesW`) in the waiter: polling a small
+file twice a second costs nothing and adds no dependency.
+
+**Conflict risk.** Low. New module; the finished-task envelope is factored
+out of `_live_task_envelope`; `main()` gains one call.
 
 ## What is *not* worth doing
 

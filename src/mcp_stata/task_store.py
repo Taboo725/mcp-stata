@@ -10,9 +10,10 @@ leaves two small files in :func:`task_dir`:
   Written by the server.
 * ``<id>.done`` -- the outcome (status, rc, error). Its appearance *is* the
   completion signal: the worker writes it the moment Stata returns, before
-  replying over a pipe that may already be gone, and the server writes it for
-  outcomes only it sees (cancellation). Hosts that can watch files can wait on
-  it instead of polling ``stata_task_status``.
+  replying over a pipe that may already be gone. The server then rewrites it
+  with ``result``, the finished task's ``stata_task_status`` envelope, and
+  alone writes outcomes only it sees (cancellation). ``mcp-stata-wait`` (see
+  ``wait.py``) blocks on this file and prints ``result``.
 
 Every function here is best effort: failing to persist a record must never fail
 the Stata run it describes.
@@ -95,11 +96,13 @@ def save(task_id: str, **fields: Any) -> None:
 
 
 def finish(path: str | Path | None, *, status: str, rc: Optional[int] = None,
-           error: Optional[str] = None, overwrite: bool = True) -> None:
+           error: Optional[str] = None, overwrite: bool = True,
+           result: Optional[dict[str, Any]] = None) -> None:
     """Write the outcome file.
 
     The worker passes ``overwrite=False``: whatever the server decided first (a
     cancellation, say) is more informative than the rc of the interrupted run.
+    Only the server passes ``result``; its presence marks the outcome final.
     """
     if not path:
         return
@@ -107,12 +110,15 @@ def finish(path: str | Path | None, *, status: str, rc: Optional[int] = None,
         path = Path(path)
         if not overwrite and path.exists():
             return
-        _write_json(path, {
+        outcome: dict[str, Any] = {
             "status": status,
             "rc": rc,
             "error": (error or None) and str(error)[:500],
             "finished_at": _now(),
-        })
+        }
+        if result is not None:
+            outcome["result"] = result
+        _write_json(path, outcome)
     except Exception as exc:
         logger.debug("Could not write task outcome %s: %s", path, exc)
 

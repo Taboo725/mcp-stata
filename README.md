@@ -317,9 +317,19 @@ The toolkit includes a catalog of "Skills", providing domain knowledge to AI age
 
 ## Tools Available (from server.py)
 
+The eleven tools below are advertised by default. The research toolkit (`stata_research_audit`,
+`stata_estimation_plan`, `stata_compare_specs`, `stata_publication_check`,
+`stata_project_reproducibility_report`) and the statest tools (`stata_run_tests`, `stata_run_test`,
+`stata_discover_tests`, `stata_get_test_results`) are opt-in: set `MCP_STATA_TOOLS` to `research`, `tests`,
+`research,tests` or `all`.
+
 * `stata_run(code, is_file=False, background=False, echo=True, as_json=True, trace=False, raw=False, max_output_lines=None, cwd=None, session_id="default", strip_smcl=True, filter_pattern=None, exclude_pattern=None)`: Execute Stata commands or a `.do` file.
   - Set `is_file=True` to treat `code` as an absolute path to a `.do` file.
-  - Set `background=True` to start long jobs asynchronously (returns `task_id`).
+  - Set `background=True` to start long jobs asynchronously. It returns `task_id` and `wait_cmd`, a shell
+    command (`mcp-stata-wait <task_id>`) that blocks until the task ends, prints its output, rc and error, and exits
+    0 on success. Run it as the host's background command: the host wakes the agent when it exits, and the wait
+    costs no context.
+  - Results include `dataset` (e.g. `"census.dta: 4,173,655 obs, 52 vars"`) when the data in memory changed.
   - Always writes output to a temporary log file and emits `notifications/logMessage` containing `{"event":"log_path","path":"..."}`.
   - May emit `notifications/progress` when the client provides a progress token/callback.
 * `stata_task_status(task_id, wait=False, timeout=60.0, poll_interval=1.0, tail_lines=0)`: Query or wait on background task status.
@@ -375,8 +385,9 @@ stata_manage_session(action="get_ui_channel", session_id="analysis")
 
 # Interrupt / cancel / background status
 stata_control(action="break", id="analysis")
-stata_run("quietly do /path/to/long_job.do", background=True, session_id="analysis")
-stata_task_status(task_id="...", wait=True, timeout=30)
+stata_run("/path/to/long_job.do", is_file=True, background=True)  # -> task_id, wait_cmd
+# shell, as a background command:  mcp-stata-wait <task_id>
+stata_task_status(task_id="...", wait=True, timeout=30)  # hosts without background commands
 stata_control(action="cancel", id="...")
 ```
 

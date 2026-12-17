@@ -32,6 +32,8 @@ class StataWorker:
         self.parent_lost = False
         self.profile_code: Optional[str] = None
         self.startup_do_file = startup_do_file
+        # (file, obs) last reported to the server; see _dataset_change.
+        self._dataset_seen: tuple[str, int] = ("", 0)
 
     def _listen_on_pipe(self):
         """Background thread to listen for out-of-band signals (like 'break')."""
@@ -346,7 +348,31 @@ class StataWorker:
             error=result.error.message if result.error else None,
             overwrite=False,
         )
+        result.dataset = self._dataset_change()
         self._emit({"event": "result", "id": msg_id, "result": result.model_dump()})
+
+    def _dataset_change(self) -> Optional[str]:
+        """Describe the data in memory if a different file or row count is there now.
+
+        Said only on change (a `use`, `merge`, `keep if`, `clear`), so the
+        model learns the data is loaded -- and stays loaded for its next call --
+        without paying for the line on every result. Adding variables alone
+        does not count as a change.
+        """
+        try:
+            from sfi import Data, SFIToolkit  # type: ignore[import-not-found]
+
+            path = SFIToolkit.macroExpand("`c(filename)'") or ""
+            n, k = int(Data.getObsTotal()), int(Data.getVarCount())
+        except Exception:
+            return None
+        if (path, n) == self._dataset_seen:
+            return None
+        self._dataset_seen = (path, n)
+        if not path and not n and not k:
+            return "empty"
+        name = os.path.basename(path.replace("\\", "/")) if path else "unsaved data"
+        return f"{name}: {n:,} obs, {k:,} vars"
 
     def _emit(self, payload: Dict[str, Any]) -> None:
         """Send to the server, unless it is gone.

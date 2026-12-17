@@ -55,6 +55,8 @@ class CommandResponse(BaseModel):
     stderr: Optional[str] = None
     smcl_output: Optional[str] = None
     artifacts: Optional[List[Dict[str, Any]]] = None
+    # The data in memory, when it changed since the session's last result.
+    dataset: Optional[str] = None
 
     @property
     def error_message(self) -> Optional[str]:

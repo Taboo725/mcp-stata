@@ -51,8 +51,8 @@ from .ui_http import UIChannelManager
 from .toolkit_catalog_data import SKILLS, SKILL_BY_ID, CHECKLISTS
 from .statest import runner as statest_runner
 from .fastmcp_schema_slim import install_slim_tool_schemas
-from .fastmcp_text_compact import install_compact_fastmcp_tool_text
-from . import dofile, task_progress, task_store
+from .fastmcp_text_compact import install_compact_fastmcp_tool_text, prune_envelope
+from . import dofile, task_progress, task_store, wait as task_wait
 from .smcl.smcl2html import strip_smcl
 from contextlib import asynccontextmanager
 
@@ -175,16 +175,18 @@ async def _warm_default_session(_app: FastMCP):
 
 # Initialize FastMCP
 SERVER_INSTRUCTIONS = """\
-Stata through stata_run. Use it for long jobs and pipelines too, rather than batch mode:
-- Long job: stata_run(..., background=True) returns a task_id and a done_file. Wait for the
-  done_file with the host's own background command (no polling), then call
-  stata_task_status(task_id) once for rc and output.
-- Pipeline of do-files: put them in one master do-file (`do 25_build.do`, `do 36_main.do`, ...)
-  and run that in the background; Stata stops at the first error.
-- Work in parallel with a running job: stata_run(..., session_id="auto") runs on a separate
-  Stata process (up to 3 by default) and leaves "default" alone. Auto sessions start empty, so load data in
-  the job.
-- Long output: pass filter_pattern=, or search the log with stata_read_log(query=...).
+Run Stata with stata_run(code=..., is_file=False), not batch mode (StataMP /e do):
+- Data stays in memory between calls. `use` a large file once, then try specifications as
+  short snippets (preserve/restore around destructive steps) instead of rereading it each run.
+- Debug a do-file: stata_run(code=<path>, is_file=True, section="120-180" or a `**#` bookmark)
+  reruns only that part, after the file's setup lines.
+- Long job or pipeline (one master do-file of `do` lines; Stata stops at the first error):
+  stata_run(..., background=True) returns task_id and wait_cmd. Run wait_cmd as a background
+  shell command: it waits without polling, then prints output, rc and error (exit 0 = success).
+  Stop it with stata_control(action="cancel", id=task_id).
+- In parallel with a running job: session_id="auto" (a separate Stata; it starts empty).
+  fresh=True clears state a failed run left behind (open postfiles, data).
+- Long output: filter_pattern="<regex>", or stata_read_log(query=...).
 """
 
 mcp = FastMCP("mcp-stata", instructions=SERVER_INSTRUCTIONS, lifespan=_warm_default_session)
@@ -584,10 +586,19 @@ class BackgroundTask:
         return "queued" if _task_queue_state(self) is not None else "running"
 
     def settle(self) -> None:
-        """Mark finished and record the outcome on disk (overriding the worker's)."""
+        """Mark finished and record the outcome on disk (overriding the worker's).
+
+        The outcome carries the finished envelope, so ``mcp-stata-wait`` and a
+        restarted server return the same output a status call here would.
+        """
         self.progress.mark_finished()
         self.done = True
-        task_store.finish(self.done_file, status=self.status, rc=self.rc, error=self.error)
+        try:
+            result = _wire_dict(_finished_task_envelope(self))
+        except Exception:
+            logger.debug("Could not build the final envelope of %s", self.task_id, exc_info=True)
+            result = {}
+        task_store.finish(self.done_file, status=self.status, rc=self.rc, error=self.error, result=result)
 
 
 _background_tasks: Dict[str, BackgroundTask] = {}
@@ -1122,6 +1133,14 @@ _ECHO_CONT_RE = re.compile(r"^(?:\{com\})?> ")
 _SMCL_TAG_RE = re.compile(r"\{[^{}]*\}")
 
 
+_TRAILING_PROMPT_RE = re.compile(r"(?:\s*\n\.)?\s*$")
+
+
+def _trim_prompt(text: str | None) -> str | None:
+    """Drop the blank lines and empty `.` prompt every run ends with."""
+    return _TRAILING_PROMPT_RE.sub("", text) if text else text
+
+
 def _drop_silent_echo(text: str) -> str:
     """Drop echoed commands that printed nothing (``global``, ``local``, ``set``, comments).
 
@@ -1184,7 +1203,7 @@ def _command_data(result: CommandResponse) -> dict[str, Any]:
     head (the echoed command) and spends the rest on the tail, where results
     and errors land.
     """
-    stdout = result.stdout
+    stdout = _trim_prompt(result.stdout)
     if stdout and len(stdout) > _STDOUT_LIMIT:
         stdout = _drop_silent_echo(stdout)
     data: dict[str, Any] = {
@@ -1192,6 +1211,8 @@ def _command_data(result: CommandResponse) -> dict[str, Any]:
         "rc": result.rc,
         "stdout": _truncate_text(stdout, limit=_STDOUT_LIMIT, hint=OUTPUT_HINT, head_share=0.2),
     }
+    if result.dataset:
+        data["dataset"] = result.dataset
     stderr = result.stderr
     duplicate = stderr and (
         (result.error is not None and stderr == result.error.details) or stderr in (result.stdout or "")
@@ -1249,7 +1270,7 @@ def _envelope_legacy_json(envelope: ToolEnvelope) -> str:
 
 def _command_result_envelope(tool: str, session_id: str, result: CommandResponse) -> ToolEnvelope:
     data = _command_data(result)
-    truncated = data["stdout"] != result.stdout
+    truncated = data["stdout"] != _trim_prompt(result.stdout)
     return _build_envelope(
         tool=tool,
         success=result.success,
@@ -1382,8 +1403,8 @@ async def stata_task_status(
     the model. While a task runs, each call returns only its progress; once it
     finishes, the call returns the command's output, rc and error, once.
 
-    For long jobs, wait on the `done_file` that stata_run returned with the host's
-    background mechanism instead of polling, then call this once.
+    For long jobs, run the `wait_cmd` that stata_run returned as a host background
+    command instead: it prints this same result when the task ends.
 
     Args:
         task_id: The task to query, or "all" for one row per active task plus tasks
@@ -1454,7 +1475,20 @@ async def _live_task_envelope(info: BackgroundTask, *, timed_out: bool, tail_lin
         )
 
     info.reported = True
-    data["kind"] = info.kind
+    envelope = _finished_task_envelope(info)
+    if tail and envelope.log is not None:
+        envelope.log.tail = tail
+    return envelope
+
+
+def _finished_task_envelope(info: BackgroundTask) -> ToolEnvelope:
+    status = info.status
+    data: dict[str, Any] = {
+        "task_id": info.task_id,
+        "status": status,
+        "progress": task_progress.build_snapshot(info.progress, status=status),
+        "kind": info.kind,
+    }
     result = info.result
     error = info.error_details or (ErrorEnvelope(message=info.error) if info.error else None)
     extras: dict[str, Any] = {}
@@ -1473,9 +1507,13 @@ async def _live_task_envelope(info: BackgroundTask, *, timed_out: bool, tail_lin
         data=data,
         error=error,
         log_path=info.log_path,
-        log_tail=tail,
         **extras,
     )
+
+
+def _wire_dict(envelope: ToolEnvelope) -> dict[str, Any]:
+    """The envelope as it goes over the wire: JSON-safe, empty slots pruned."""
+    return prune_envelope(envelope.model_dump(mode="json"))
 
 
 _UNSETTLED = {"running", "orphaned"}
@@ -1486,7 +1524,7 @@ _PERSISTED_NOTES = {
     ),
     "orphaned": (
         "Started before the server restarted and still running in its Stata worker (pid {worker_pid}). "
-        "It cannot be cancelled from here. Wait with wait=True (or for done_file to appear), then read the log."
+        "It cannot be cancelled from here. Wait with wait_cmd (or wait=True), then read the log."
     ),
     "killed_on_restart": (
         "Its Stata worker exited together with the server that started it, before the task finished. "
@@ -1505,10 +1543,19 @@ def _persisted_task_envelope(task_id: str, record: Optional[dict[str, Any]], *, 
             data=TaskResult(task_id=task_id, status="not_found").model_dump(exclude_none=True),
             error=ErrorEnvelope(message=f"Task {task_id} not found"),
         )
+    if record.get("result"):
+        # Finished under a server that has since restarted, which recorded
+        # the formatted result: return it as that server would have.
+        envelope = ToolEnvelope.model_validate(record["result"])
+        if tail_lines > 0 and envelope.log is not None:
+            envelope.log.tail = _tail_file(envelope.log.path, tail_lines)
+        return envelope
     status = record["status"]
     data = {key: record[key] for key in (
-        "task_id", "status", "kind", "rc", "command", "created_at", "finished_at", "done_file",
+        "task_id", "status", "kind", "rc", "command", "created_at", "finished_at",
     ) if record.get(key) is not None}
+    if status in _UNSETTLED:
+        data["wait_cmd"] = task_wait.command(task_id)
     data["note"] = _PERSISTED_NOTES.get(status, _PERSISTED_DONE_NOTE).format(**record)
     error = None
     if record.get("error") or status == "killed_on_restart":
@@ -1677,14 +1724,14 @@ async def stata_run(
     This is the primary tool for interacting with Stata. It supports both
     synchronous execution and background processing for long-running scripts.
 
-    **Background mode** (`background=True`) returns a `task_id` immediately while
-    execution continues in a separate task. Post-return notifications are NOT
-    surfaced to the model, so collect every task before the turn ends: call
-    `stata_task_status(task_id=<id>, wait=True, timeout=<N>)` until `status` is
-    `done`, `failed` or `cancelled`. For a long job, prefer waiting on the returned
-    `done_file` with the host's own background mechanism (e.g. a background shell
-    command that loops until the file exists), which costs no context while it
-    waits; then call stata_task_status once for the result.
+    The session keeps its data in memory between calls: load a large dataset once,
+    then send short snippets instead of rerunning a whole do-file per specification.
+
+    **Background mode** (`background=True`) returns a `task_id` and a `wait_cmd`
+    at once. Run `wait_cmd` as a host background shell command: it blocks without
+    polling, then prints the output, rc and error and exits (0 = success), so the
+    wait costs no context. Without background commands, collect the task with
+    `stata_task_status(task_id=<id>, wait=True)` before the turn ends.
 
     A synchronous call still running after MCP_STATA_AUTO_BACKGROUND_AFTER seconds
     (default 60; 0 disables) returns early with `auto_backgrounded: true` and a
@@ -1698,8 +1745,7 @@ async def stata_run(
     Args:
         code: The Stata command string or the absolute path to a .do file.
         is_file: If True, the `code` parameter is treated as a path to a script file.
-        background: If True, runs the operation in the background. Requires
-            immediate follow-up with stata_task_status(wait=True).
+        background: If True, return at once with task_id and wait_cmd (see above).
         ctx: FastMCP-injected request context for session and notification routing.
         echo: If True, includes the original command in the captured output.
         as_json: If True, returns a structured JSON response envelope.
@@ -1732,7 +1778,7 @@ async def stata_run(
     Returns:
         For sync calls: The execution output. Long output keeps a short head and a long
             tail (max 5,000 chars); use filter_pattern or `stata_read_log` for the rest.
-        For background calls: `task_id`, `done_file` and the initial status.
+        For background calls: `task_id`, `wait_cmd` and the initial status.
     """
     risk = _classify_command_risk(code)
     # Editing data and writing files is what analysis does; flag only what
@@ -1993,7 +2039,7 @@ async def stata_run(
         _register_task(task_info)
         await _wait_for_log_path(task_info)
         queued = _task_queue_state(task_info)
-        submit_data = {"task_id": task_id, "status": "queued" if queued else "started", "done_file": task_info.done_file}
+        submit_data = {"task_id": task_id, "status": "queued" if queued else "started", "wait_cmd": task_wait.command(task_id)}
         if queued:
             submit_data["queued_behind"] = _describe_request(queued.get("executing"))
             warnings = warnings + [_busy_session_warning(session_id, submit_data["queued_behind"])]
@@ -2041,7 +2087,7 @@ async def stata_run(
                     "task_id": task_id,
                     "status": "started",
                     "auto_backgrounded": True,
-                    "done_file": task_info.done_file,
+                    "wait_cmd": task_wait.command(task_id),
                     "progress": snapshot,
                 },
                 log_path=task_info.log_path,
@@ -2070,10 +2116,9 @@ _NOTABLE_RISKS = ("destructive", "package-installing", "external-url")
 def _follow_up_actions(task_id: str) -> list[str]:
     """How to collect a task: said once, when it starts, not on every poll."""
     return [
-        f"Collect it before the turn ends: stata_task_status(task_id='{task_id}', wait=True, timeout=<N>) "
-        "until status is done, failed or cancelled; relay data.progress.summary while it runs. "
-        "For a long job, wait instead for data.done_file to exist using a host background command "
-        "(no context cost), then call stata_task_status once.",
+        "Run data.wait_cmd as a background shell command: it exits when the task ends and prints "
+        "the output, rc and error (exit 0 = success), costing nothing while it waits. Without "
+        f"background commands: stata_task_status(task_id='{task_id}', wait=True).",
         f"To stop it: stata_control(action='cancel', id='{task_id}').",
     ]
 
@@ -3472,6 +3517,29 @@ async def stata_get_test_results(session_id: str = "default") -> ToolEnvelope:
     )
     return envelope
 
+TOOLSET_ENV = "MCP_STATA_TOOLS"
+# Advertised only on request: hosts that defer tool schemas list every name,
+# and a long list of tools reads as a long manual to get through first.
+_OPTIONAL_TOOLS = {
+    "research": (
+        "stata_research_audit", "stata_estimation_plan", "stata_compare_specs",
+        "stata_publication_check", "stata_project_reproducibility_report",
+    ),
+    "tests": ("stata_run_tests", "stata_run_test", "stata_discover_tests", "stata_get_test_results"),
+}
+
+
+def _apply_toolset() -> None:
+    """Keep the core tools, plus the groups MCP_STATA_TOOLS names ("research", "tests", "all")."""
+    wanted = {part.strip().lower() for part in os.environ.get(TOOLSET_ENV, "").split(",")}
+    if "all" in wanted:
+        return
+    for group, names in _OPTIONAL_TOOLS.items():
+        if group not in wanted:
+            for name in names:
+                mcp.remove_tool(name)
+
+
 def main():
     if "--version" in sys.argv:
         print(SERVER_VERSION)
@@ -3513,6 +3581,7 @@ def main():
 
     # The default session is started by _warm_default_session, inside the
     # server's own event loop, so the handshake never waits for Stata.
+    _apply_toolset()
     mcp.run()
 
 if __name__ == "__main__":

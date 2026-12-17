@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import subprocess
 import time
 from contextlib import AsyncExitStack
 
@@ -49,7 +50,8 @@ def test_task_outlives_a_killed_server(tmp_path):
                 "stata_run", code='sleep 6000\ndisplay "survived"', background=True, session_id="w",
             )
             task_id = started["data"]["task_id"]
-            assert started["data"]["done_file"].endswith(f"{task_id}.done")
+            wait_cmd = started["data"]["wait_cmd"]
+            assert wait_cmd.endswith(f"{task_id}.done")
             record = await _wait_for_record(task_dir / f"{task_id}.json", "worker_pid", "log_path")
             kill_pid(record["server_pid"])
 
@@ -63,6 +65,12 @@ def test_task_outlives_a_killed_server(tmp_path):
                 assert final["data"]["status"] == "done", final
                 assert final["data"]["rc"] == 0
                 assert "survived" in final["log"]["tail"]
+
+            # The waiter reads the same outcome; with no server left to format
+            # it, it prints the log's tail.
+            waited = subprocess.run(wait_cmd, shell=True, capture_output=True, encoding="utf-8", timeout=60)
+            assert waited.returncode == 0, waited
+            assert waited.stdout.startswith("done · rc 0") and "survived" in waited.stdout
 
             # Having finished, the orphaned worker exits instead of holding a licence.
             deadline = time.monotonic() + 15

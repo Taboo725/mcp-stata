@@ -53,6 +53,7 @@ Issues = "https://github.com/tmonk/mcp-stata/issues"
 
 [project.scripts]
 mcp-stata = "mcp_stata.server:main"
+mcp-stata-wait = "mcp_stata.wait:main"
 
 [build-system]
 requires = ["hatchling"]
