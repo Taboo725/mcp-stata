@@ -22,7 +22,7 @@ Thank you for your interest in contributing to mcp-stata! This guide will help y
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/tmonk/mcp-stata.git
+   git clone https://github.com/Taboo725/mcp-stata.git
    cd mcp-stata
    ```
 
@@ -261,9 +261,8 @@ The CI workflow is defined in `.github/workflows/build-test.yml` and `.github/wo
 
 ## Getting Help
 
-- **Issues**: [GitHub Issues](https://github.com/tmonk/mcp-stata/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/tmonk/mcp-stata/discussions)
-- **Author**: [Thomas Monk](https://tdmonk.com)
+- **Change history**: [PATCHES.md](PATCHES.md) explains each change made since the fork.
+- **Original author**: [Thomas Monk](https://tdmonk.com) ([tmonk/mcp-stata](https://github.com/tmonk/mcp-stata))
 
 ## License
 

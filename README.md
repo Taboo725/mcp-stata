@@ -1,101 +1,74 @@
 # Stata MCP Server (mcp-stata)
 
-<a href="https://cursor.com/en-US/install-mcp?name=mcp-stata&config=eyJjb21tYW5kIjogInV2eCAtLXJlZnJlc2ggLS1yZWZyZXNoLXBhY2thZ2UgbWNwLXN0YXRhIC0tZnJvbSBtY3Atc3RhdGFAbGF0ZXN0IG1jcC1zdGF0YSJ9"><img src="https://cursor.com/deeplink/mcp-install-dark.svg" alt="Install MCP Server" height="20"></a>&nbsp;
-<a href="https://pypi.org/project/mcp-stata/"><img src="https://img.shields.io/pypi/v/mcp-stata?style=flat&color=black" alt="PyPI - Version" height="20"></a> 
+English | [简体中文](README.zh-CN.md)
 
-**mcp-stata** is an agentic toolkit for empirical researchers. It gives AI agents native control over a local Stata installation, allowing agents to run do-files, inspect data, check stored results, and export graphs. Contains a skills catalog for workflows researchers use often: auditing data, replication and robustness checks, specification comparisons, publication QA, referee responses, and modernization of legacy code. Featured in <a href="https://www.stata.com/stata-news/news41-2/community-corner-ai-tools/"><img src="https://raw.githubusercontent.com/tmonk/mcp-stata/refs/heads/main/img/stata.svg"  height="10px" alt="Stata" style="vertical-align:middle; margin-top: -5px;"/> News</a>.
+**mcp-stata** gives AI agents native control over a local Stata installation: run commands and do-files,
+inspect data, read stored results and export graphs. It ships a skills catalog for common research work:
+data audits, replication and robustness checks, publication QA, referee responses and modernizing legacy code.
 
-> If you'd like a fully integrated VS Code extension to run Stata code without leaving your IDE, and also allow AI agent interaction, check out my other project: [<img src="https://raw.githubusercontent.com/tmonk/stata-workbench/refs/heads/main/img/icon.png" height="12px"> Stata Workbench](https://github.com/tmonk/stata-workbench/).
+This project continues [tmonk/mcp-stata](https://github.com/tmonk/mcp-stata), created by
+[Thomas Monk](https://tdmonk.com) (London School of Economics), last updated upstream in May 2026. It is
+developed independently on the `mine` branch and is not published to PyPI: the `mcp-stata` package there is
+the original project. Install from this repository as shown below.
 
-Built by <a href="https://tdmonk.com">Thomas Monk</a>, London School of Economics.
-<!-- mcp-name: io.github.tmonk/mcp-stata -->
+## What this version adds
 
-This server enables LLMs to:
-- **Execute Stata code**: run any Stata command (e.g. `sysuse auto`, `regress price mpg`).
-- **Inspect data**: retrieve dataset summaries and variable codebooks.
-- **Export graphics**: generate and view Stata graphs (histograms, scatterplots).
-- **Streaming graph caching**: automatically cache graphs during command execution for instant exports.
-- **Verify results**: programmatically check stored results (`r()`, `e()`) for accurate validation.
-- **Drive paper workflows**: run structured research audits, estimation planning, specification comparisons, publication checks, and reproducibility diagnostics.
-- **Use modern MCP surfaces**: discover prompts, project/session resources, artifacts, and safety metadata through structured tool envelopes.
+Built for long empirical sessions, where batch mode (`StataMP /e do`) used to be the safer choice.
+[PATCHES.md](PATCHES.md) records each change, why it was made and what it measured.
 
-## Quickstart
-
-### 1 · Install
-
-macOS/Linux:
-```bash
-curl -LsSf https://mcp-stata-install.tdmonk.com/install.sh | bash
-```
-
-Windows (PowerShell):
-```powershell
-irm https://mcp-stata-install.tdmonk.com/install.ps1 | iex
-```
-
-Client-specific examples:
-
-| Client | macOS/Linux | Windows (PowerShell) |
-|--------|-------------|----------------------|
-| **Claude Code** | `bash <(curl -LsSf https://mcp-stata-install.tdmonk.com/install.sh) --agent claude` | `& ([scriptblock]::Create((irm https://mcp-stata-install.tdmonk.com/install.ps1 &#124; iex))) --agent claude` |
-| **Codex** | `bash <(curl -LsSf https://mcp-stata-install.tdmonk.com/install.sh) --agent codex` | `& ([scriptblock]::Create((irm https://mcp-stata-install.tdmonk.com/install.ps1 &#124; iex))) --agent codex` |
-| **Gemini** | `bash <(curl -LsSf https://mcp-stata-install.tdmonk.com/install.sh) --agent gemini` | `& ([scriptblock]::Create((irm https://mcp-stata-install.tdmonk.com/install.ps1 &#124; iex))) --agent gemini` |
-| **Cursor** | `bash <(curl -LsSf https://mcp-stata-install.tdmonk.com/install.sh) --agent cursor` | `& ([scriptblock]::Create((irm https://mcp-stata-install.tdmonk.com/install.ps1 &#124; iex))) --agent cursor` |
-| **Windsurf** | `bash <(curl -LsSf https://mcp-stata-install.tdmonk.com/install.sh) --agent windsurf` | `& ([scriptblock]::Create((irm https://mcp-stata-install.tdmonk.com/install.ps1 &#124; iex))) --agent windsurf` |
-| **VS Code** | `bash <(curl -LsSf https://mcp-stata-install.tdmonk.com/install.sh) --agent vscode` | `& ([scriptblock]::Create((irm https://mcp-stata-install.tdmonk.com/install.ps1 &#124; iex))) --agent vscode` |
-| **Auto-detect / default** | `bash <(curl -LsSf https://mcp-stata-install.tdmonk.com/install.sh)` | `& ([scriptblock]::Create((irm https://mcp-stata-install.tdmonk.com/install.ps1 &#124; iex)))` |
-
-### 2 · Verify
-
-Ask your agent:
-
-```
-Do you have access to the Stata agentic toolkit? (mcp-stata)
-```
-
-It will confirm the connection and describe all available tools and skills.
-
-### 3 · Try it
-
-```
-Load the auto dataset and run a regression of price on mpg
-```
-
-## Academic Research Workflows
-
-The toolkit is designed for empirical economics research.
-
-- Replication and robustness: rerun pipelines, compare specifications, and preserve an audit trail.
-- Data audit: check structure, missingness, duplicate identifiers, suspicious coding, and documentation readiness.
-- Publication QA: review tables and figures for paper-ready presentation.
-- Referee response: organize reruns and evidence for critiques or coauthor requests.
-- Environment diagnosis: troubleshoot Stata discovery, package availability, graph export, and managed-machine quirks.
-- Safety and diagnostics: diagnose the MCP server, and enforce the safety of code run through the server.
+- **Long jobs without polling.** `stata_run(background=True)` returns `wait_cmd`; the host runs it as a
+  background command, which prints the output, rc and error when Stata finishes. Live progress and stall
+  diagnosis (`busy_silent` vs `possibly_stuck`) in between.
+- **Parallel work.** `session_id="auto"` runs on a separate Stata process instead of queueing behind a busy one.
+- **Survives restarts.** A task outlives the server that started it; its outcome is kept on disk.
+- **Debug do-files in seconds.** `section="120-180"` or a `**#` bookmark reruns one part after the file's setup
+  lines; `fresh=True` clears state a failed run left behind.
+- **Compact results.** Each piece of output once, `include`d setup files not echoed, help pages budgeted,
+  11 tools advertised by default, and a `dataset` line when the data in memory changes.
+- **Fixes** for Windows worker start-up, `break`/cancel that never interrupted Stata, swallowed `capture`
+  errors failing a run, and more.
 
 ## Prerequisites
 
-- **Stata 17+** (Stata MP, SE, or BE). Must be licensed and installed locally.
-- **Python 3.11+**
-- **uv** (recommended)
+- **Stata 17+** (MP, SE or BE), licensed and installed locally.
+- **Python 3.11+** and [uv](https://docs.astral.sh/uv/).
 
-> **Note on `pystata`**: This server uses the proprietary `pystata` module that is included with your Stata installation. There is a third-party package named `pystata` on PyPI that is **not** the official Stata package and should not be installed. MCP-Stata handles finding and loading the official module from your Stata directory automatically.
+> **Note on `pystata`**: the server uses the proprietary `pystata` module that ships with Stata and finds it
+> automatically. The unrelated `pystata` package on PyPI is **not** it; do not install that.
 
-## Run as a published tool with `uvx`
-
-```bash
-uvx --refresh --refresh-package mcp-stata --from mcp-stata@latest mcp-stata
-```
-
-`uvx` is an alias for `uv tool run` and runs the tool in an isolated, cached environment.
-
-`uvx` may re-resolve, and with `--refresh` always re-resolves, the package on every launch, which can exceed a host's
-connect timeout (Claude Code allows 30s). If the server times out on start, install it once and launch the binary:
+## Install
 
 ```bash
-uv tool install mcp-stata      # update later with: uv tool upgrade mcp-stata
+uv tool install --from git+https://github.com/Taboo725/mcp-stata@mine mcp-stata
 ```
 
-then use `"command": "mcp-stata"` with no `args` in the configs below.
+This puts two commands on your PATH: `mcp-stata` (the server) and `mcp-stata-wait` (waits for a background
+task). Update with `uv tool upgrade mcp-stata`, while no MCP client is connected.
+
+Register the server with your client (stdio transport):
+
+```json
+{
+  "mcpServers": {
+    "mcp-stata": { "command": "mcp-stata" }
+  }
+}
+```
+
+| Client | Where |
+|---|---|
+| Claude Code | `claude mcp add mcp-stata -- mcp-stata` |
+| Claude Desktop | Settings → Developer → Edit Config (`claude_desktop_config.json`); restart afterwards |
+| Codex | `~/.codex/config.toml`: `[mcp_servers.mcp-stata]` with `command = "mcp-stata"` |
+| Cursor | `~/.cursor/mcp.json` or `.cursor/mcp.json` |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json`; refresh in the UI |
+| Antigravity | Manage MCP Servers → View raw config (`mcp_config.json`) |
+| VS Code | `.vscode/mcp.json`, top-level key `servers` instead of `mcpServers`, plus `"type": "stdio"` |
+
+Launch the installed command rather than `uvx --from git+...`: `uvx` re-resolves the branch whenever it moved,
+which can exceed a client's connect timeout (Claude Code allows 30s).
+
+Then ask your agent to load the auto dataset and regress price on mpg.
 
 ## Configuration
 
@@ -123,6 +96,19 @@ The server will automatically try the following locations in order of preference
 2. System temporary directory
 3. `~/.mcp-stata/temp`
 4. Current working directory subdirectory (`.tmp/`)
+
+### Behaviour settings
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MCP_STATA_TOOLS` | core | Also advertise `research`, `tests` or `all` tools |
+| `MCP_STATA_ALLOWED_ROOTS` | | Extra directories do-files may run from (beyond the project, cwd and temp) |
+| `MCP_STATA_MAX_AUTO_SESSIONS` | 3 | Separate Stata processes `session_id="auto"` may start |
+| `MCP_STATA_AUTO_BACKGROUND_AFTER` | 60 | Seconds before a synchronous run continues in the background; `0` never |
+| `MCP_STATA_TASK_WAIT_MAX` | 1800 | Longest single `stata_task_status(wait=True)` |
+| `MCP_STATA_TASK_DIR` | `~/.mcp-stata/tasks` | Where task records and outcomes are kept (7 days) |
+| `MCP_STATA_HELP_MAX_CHARS` | 4000 | Budget for one `stata_get_help` page; `0` unlimited |
+| `MCP_STATA_SESSION_INIT_TIMEOUT` | 45 | Seconds to wait for a new Stata session to start |
 
 ### Startup Do Files
 
@@ -152,157 +138,6 @@ Optional `env` example (add inside your MCP server entry):
 }
 ```
 
-## IDE Setup (MCP)
-
-This MCP server uses the **stdio** transport (the IDE launches the process and communicates over stdin/stdout).
-
----
-
-### Claude Desktop
-
-Open Claude Desktop → **Settings** → **Developer** → **Edit Config**.
-Config file locations include:
-
-* macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
-* Windows: `%APPDATA%\Claude\claude_desktop_config.json`
-
-#### Published tool (uvx)
-
-```json
-{
-  "mcpServers": {
-    "mcp-stata": {
-      "command": "uvx",
-        "args": [
-        "--refresh",
-        "--refresh-package",
-        "mcp-stata",
-        "--from",
-        "mcp-stata@latest",
-        "mcp-stata"
-      ]
-    }
-  }
-}
-```
-
-After editing, fully quit and restart Claude Desktop to reload MCP servers.
-
----
-
-### Cursor
-
-Cursor supports MCP config at:
-
-* Global: `~/.cursor/mcp.json`
-* Project: `.cursor/mcp.json`
-
-#### Published tool (uvx)
-
-```json
-{
-  "mcpServers": {
-    "mcp-stata": {
-      "command": "uvx",
-       "args": [
-        "--refresh",
-        "--refresh-package",
-        "mcp-stata",
-        "--from",
-        "mcp-stata@latest",
-        "mcp-stata"
-      ]
-    }
-  }
-}
-```
-
----
-
-### Windsurf
-
-Windsurf supports MCP plugins and also allows manual editing of `mcp_config.json`. After adding/editing a server, use the UI’s refresh so it re-reads the config.
-
-A common location is `~/.codeium/windsurf/mcp_config.json`.
-#### Published tool (uvx)
-
-```json
-{
-  "mcpServers": {
-    "mcp-stata": {
-      "command": "uvx",
-        "args": [
-        "--refresh",
-        "--refresh-package",
-        "mcp-stata",
-        "--from",
-        "mcp-stata@latest",
-        "mcp-stata"
-      ]
-    }
-  }
-}
-```
-
----
-
-### Google Antigravity
-
-In Antigravity, MCP servers are managed from the MCP store/menu; you can open **Manage MCP Servers** and then **View raw config** to edit `mcp_config.json`.
-
-#### Published tool (uvx)
-
-```json
-{
-  "mcpServers": {
-    "mcp-stata": {
-      "command": "uvx",
-        "args": [
-        "--refresh",
-        "--refresh-package",
-        "mcp-stata",
-        "--from",
-        "mcp-stata@latest",
-        "mcp-stata"
-      ]
-    }
-  }
-}
-```
-
----
-
-### Visual Studio Code
-
-VS Code supports MCP servers via a `.vscode/mcp.json` file. The top-level key is **`servers`** (not `mcpServers`).
-
-Create `.vscode/mcp.json`:
-
-#### Published tool (uvx)
-
-```json
-{
-  "servers": {
-    "mcp-stata": {
-      "type": "stdio",
-      "command": "uvx",
-      "args": [
-        "--refresh",
-        "--refresh-package",
-        "mcp-stata",
-        "--from",
-        "mcp-stata@latest",
-        "mcp-stata"
-      ]
-    }
-  }
-}
-```
-
-VS Code documents `.vscode/mcp.json` and the `servers` schema, including `type` and `command`/`args`.
-
----
-
 ## Skills Catalog
 
 The toolkit includes a catalog of "Skills", providing domain knowledge to AI agents.
@@ -323,8 +158,12 @@ The eleven tools below are advertised by default. The research toolkit (`stata_r
 `stata_discover_tests`, `stata_get_test_results`) are opt-in: set `MCP_STATA_TOOLS` to `research`, `tests`,
 `research,tests` or `all`.
 
-* `stata_run(code, is_file=False, background=False, echo=True, as_json=True, trace=False, raw=False, max_output_lines=None, cwd=None, session_id="default", strip_smcl=True, filter_pattern=None, exclude_pattern=None)`: Execute Stata commands or a `.do` file.
-  - Set `is_file=True` to treat `code` as an absolute path to a `.do` file.
+* `stata_run(code, is_file=False, background=False, session_id="default", filter_pattern=None, section=None, fresh=False, ...)`: Execute Stata commands or a `.do` file. Less common arguments: `echo`, `echo_includes`, `exclude_pattern`, `max_output_lines`, `cwd`, `trace`, `raw`, `strip_smcl`, `read_only`, `allow_unsafe_paths`, `as_json`.
+  - Set `is_file=True` to treat `code` as an absolute path to a `.do` file; `section="120-180"` or a `**#`
+    bookmark runs only that part, after the file's setup lines.
+  - `session_id="auto"` runs on an idle separate Stata process; `fresh=True` runs `clear all` first.
+  - `filter_pattern` returns only matching lines. Output over 5,000 characters keeps a short head and a long
+    tail; the rest stays in the log.
   - Set `background=True` to start long jobs asynchronously. It returns `task_id` and `wait_cmd`, a shell
     command (`mcp-stata-wait <task_id>`) that blocks until the task ends, prints its output, rc and error, and exits
     0 on success. Run it as the host's background command: the host wakes the agent when it exits, and the wait
@@ -349,6 +188,7 @@ The eleven tools below are advertised by default. The research toolkit (`stata_r
   - `detect`: Returns metadata about the Stata installation (version, flavor, OS) and optionally SSC packages.
   - `history_diff` returns tracked changes in variables/macros and dataset dimensions.
   - `history_stats` returns retained window metadata (`history_size`, `earliest_command`, `latest_command`, `max_history_entries`).
+* `stata_doctor(session_id="default")`: Diagnose the server and the Stata environment.
 
 ### Common action examples
 
@@ -551,7 +391,8 @@ Notes:
 
 ## License
 
-This project is licensed under the GNU Affero General Public License v3.0 or later.
+This project is licensed under the GNU Affero General Public License v3.0 or later, as is the original
+[tmonk/mcp-stata](https://github.com/tmonk/mcp-stata) by Thomas Monk on which it is based.
 See the LICENSE file for the full text.
 
 ## Error reporting
@@ -586,5 +427,3 @@ pytest -v -m "not requires_stata"
 # Build the package
 python -m build
 ```
-
-[![Tests](https://github.com/tmonk/mcp-stata/actions/workflows/build-test.yml/badge.svg)](https://github.com/tmonk/mcp-stata/actions/workflows/build-test.yml)
