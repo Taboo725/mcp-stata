@@ -1,11 +1,10 @@
-# Fork patches
+# Patches
 
-This fork tracks `tmonk/mcp-stata`. `main` is kept as an exact mirror of
-upstream; every local change lives on `mine`, which is `main` plus the commits
-listed below, in order, with no merge commits.
-
-Keeping the series linear and each commit small is what makes
-`git rebase upstream/main` cheap after a `sync fork`.
+This project began as a fork of `tmonk/mcp-stata` (last upstream commit
+2026-05-11). Development continues on `mine`, the default branch; `main` stays
+as the last upstream state. Each entry below records one change: the symptom,
+its cause, the fix, what was measured, and what was rejected, so a rejected
+idea is not proposed again.
 
 | # | Commit subject | Files touched |
 |---|---|---|
@@ -30,6 +29,7 @@ Keeping the series linear and each commit small is what makes
 | 19 | `feat(server): stata_run fresh=True, start-up timings, faster launch docs` | `src/mcp_stata/server.py`, `sessions.py`, `README.md` (+1 new test file) |
 | 20 | `fix(client): report a do-file's own exit status, not an error capture swallowed` | `src/mcp_stata/stata_client.py`, `server.py`, `tests/server/test_output_compaction_unit.py` (+1 new test file) |
 | 21 | `feat: mcp-stata-wait for long jobs, core toolset, dataset line` | `src/mcp_stata/server.py`, `task_store.py`, `worker.py`, `models.py`, `pyproject.toml`, `README.md`, two existing e2e tests (+1 new module, +2 new test files) |
+| 22 | `chore: continue as an independent project at 4.0.0` | `PATCHES.md`, `pyproject.toml`, `Cargo.toml`, `server.json`, plugin manifests and installers, `scripts/maintenance/generate_toolkit_catalog.py`, `toolkit_catalog_data.py`; removes `scripts/sync-fork.*` |
 
 ## 1. Worker spawn deadlocks on the stdio stdin pipe (Windows)
 
@@ -55,9 +55,6 @@ children inherit a handle nobody is blocked on. Windows only.
 
 **Measured.** First call on a new session: 45.06s (timeout) → 2.6s.
 
-**Conflict risk.** Low. One new self-contained function plus one call site in
-`main()`, next to the existing `_install_stdout_filter()`.
-
 ## 2. A session that fails to start poisons the pool
 
 **Symptom.** After the timeout above, *every* later call on that session id
@@ -72,9 +69,6 @@ in `_sessions`, and then neither rebuilt nor re-waited.
 longer alive) before returning, so the next call builds a fresh worker. Report
 what actually happened — init timeout vs. worker exit — and make the wait
 configurable via `MCP_STATA_SESSION_INIT_TIMEOUT` (default 45s).
-
-**Conflict risk.** Medium: it rewrites the body of `get_or_create_session`. If
-upstream touches that method, re-apply by hand — the shape is small.
 
 ## 3. `clear all` floods the output with the startup reload
 
@@ -103,18 +97,12 @@ disables the reload entirely; it is no longer needed.
 **Measured.** 5194 characters with both markers missing → 77 characters with
 both present.
 
-**Conflict risk.** Medium. Three small reorderings in long functions plus a
-parameter on `_load_startup_do_file`. `git rebase` usually reapplies them
-cleanly because the surrounding context lines are distinctive.
-
 ## 4. Truncation kept only the tail
 
 `_truncate_text` returned only the last 5000 characters. Stata puts the echoed
 command and any error at the top and the results table at the bottom, so a
 tail-only window can drop the lines that say what ran. Now keeps the first
 third and the last two thirds of the budget.
-
-**Conflict risk.** Low, one small function.
 
 ## 5. `stata_get_help` returned whole help pages
 
@@ -147,10 +135,6 @@ old line heuristics.
 
 **Measured.** Seven common topics: 111,112 chars → 20,409. **-82%.**
 
-**Conflict risk.** Medium. `_extract_help_format` is rewritten wholesale, so an
-upstream change to it conflicts as a block — re-apply by taking this version.
-The `_truncate_text` signature change is additive and defaults to the old text.
-
 ## 6. Every tool schema shipped pydantic's auto-generated titles
 
 **Symptom.** ~4,400 characters (~1,100 tokens) of `"title": "As Json"` beside
@@ -169,9 +153,6 @@ survives. Nothing functional depends on these dicts: arguments validate against
 **Measured.** `inputSchema` across all 20 tools: 10,161 → 7,028 chars (-31%).
 `outputSchema` 56,000 → 39,256 (-30%); Claude Code does not send `outputSchema`
 to the model, but hosts that do now pay less.
-
-**Conflict risk.** Low. One new module plus one call site next to the existing
-`install_compact_fastmcp_tool_text()`.
 
 ## 7. Upstream's companion-text test contradicts upstream's default
 
@@ -212,9 +193,6 @@ identifiers are dropped, since names are interpolated into Stata code.
 genuine (`which gcollapse` also fails, so `gtools` really is absent).
 `stata_doctor` now warns about `gtools, eventstudyinteract` and nothing else.
 
-**Conflict risk.** Low. `_package_summary` is replaced wholesale and gains two
-helpers next to it; the `detect` branch gains one extra session call.
-
 ## 9. MCP SDK 2.0 breaks start-up
 
 **Symptom.** A fresh `pip install mcp-stata` (or `uv lock --upgrade`) pulls
@@ -228,10 +206,6 @@ SDK 2.0 removed the `mcp.server.fastmcp` package the server is built on.
 resolves within 1.x (1.30.0 at the time of writing). A unit test asserts the
 bound so it is not lost in a rebase.
 
-**Conflict risk.** Low, one line in `pyproject.toml` plus the matching lock
-entry. If upstream adds its own bound, drop this commit; if it ports to SDK 2,
-drop it and re-lock.
-
 ## 10. Literal `{}` in output failed the whole command
 
 **Symptom.** Any command whose echo or output contained `{}` or `{ }` -- a
@@ -242,8 +216,6 @@ Mata loop body, `display "{}"`, a regex -- failed with
 without checking for an empty tag; `{:x}` crashed the same way one line up.
 
 **Fix.** Emit tags that are not directives verbatim.
-
-**Conflict risk.** Low, a guard in one function.
 
 ## 11. `break` and `cancel` never interrupted Stata
 
@@ -264,9 +236,6 @@ stopped within 0.5s, next command immediate. A break sent while idle does not
 leak into the next command. Upstream's `test_break_session_tool_logic`
 (issue #34) now passes.
 
-**Conflict risk.** Low. `_request_break_in`/`_request_break_in_fast` are
-rewritten around one new static helper.
-
 ## 12. Do-file progress stuck at 0/N
 
 **Cause.** The line counter matched `^\.\s+\S` against raw SMCL, where an
@@ -276,8 +245,6 @@ long silent command.
 
 **Fix.** Match on tag-free text, carry a split line over to the next chunk,
 report on every change.
-
-**Conflict risk.** Low, inside `run_do_file_streaming`'s local callback.
 
 ## 13. A dead worker left its request hanging forever
 
@@ -296,8 +263,6 @@ raising log/progress callback no longer kills the listener.
 
 **Measured.** Killed worker: hung → task `failed` ("exited unexpectedly",
 with exit code) within ~1s; the next call rebuilds the session.
-
-**Conflict risk.** Medium. `_listen_to_worker`'s loop is restructured.
 
 ## 14. Long runs were a black box
 
@@ -325,9 +290,6 @@ tell progress from a hang; `stata_task_status` could only say `running`.
 - A task cancelled before its first step used to stay `running` forever and
   leave its Stata call alive; a done-callback now finalizes it.
 
-**Conflict risk.** Medium. `stata_run`'s sync branch and the body of
-`stata_task_status` change; the rest is additive.
-
 ## 15. Queued work looked like running (or stuck) work
 
 **Symptom.** A second job sent to a busy session reported `running`, and after
@@ -354,9 +316,6 @@ a command starts executing. And once patch 11 made break real, cancelling a
 **Measured.** Submitting behind an 8s job: blocked ~8s → returns in <0.1s.
 Cancelling the queued job leaves the running one to finish normally.
 
-**Conflict risk.** Medium. `_call_raw`'s cancellation branch and the worker's
-main loop change; the rest is additive.
-
 ## 16. Parallel work needed manual session juggling
 
 **Fix.**
@@ -374,9 +333,6 @@ main loop change; the rest is additive.
 
 **Measured.** Three 6s jobs: 19.3s on one session → 6.7s with `auto`.
 
-**Conflict risk.** Low. New helpers plus a few lines at the top of `stata_run`
-and `stata_task_status`.
-
 ## 17. Orphaned workers never exited
 
 **Symptom.** Kill the server while a job runs (a host dropping the connection
@@ -393,9 +349,6 @@ sends must tolerate it (in patch 18, `worker.py`): `_emit` drops messages once t
 output is still in the log), and an orphaned worker leaves via `os._exit(0)`
 after its command, since interpreter shutdown can block on the embedded Stata
 runtime.
-
-**Conflict risk.** Low. One line in `StataSession.__init__` and the target
-moved to module level.
 
 ## 18. A server restart lost every task
 
@@ -421,9 +374,6 @@ timeout, because `main()` started the default session before serving.
 
 **Measured.** Server killed mid-job, new server started: `not_found` →
 `orphaned`, then `done` with rc 0 and the log tail; the worker exits.
-
-**Conflict risk.** Low-medium. New module; `main()` loses its `asyncio.run`;
-`stata_task_status` is restructured around `BackgroundTask.status`.
 
 ## 18, continued: every result repeated itself
 
@@ -454,9 +404,6 @@ the results in the middle were cut.
 - Truncation keeps 1/5 head, 4/5 tail and names `filter_pattern` as the way
   in; `next_actions` mentions it only when output was actually cut.
 
-**Conflict risk.** Medium. `_command_data`/`_command_result_envelope` are
-rewritten; the wire pruning lives in the already-patched companion-text module.
-
 ## 18, continued: long jobs and late errors were expensive
 
 **Symptom.** A 55-minute job took twenty-odd `stata_task_status` calls (the
@@ -474,8 +421,6 @@ minutes of rerunning everything before it.
   `global`, `local`, `cd`, `set`, `version`, ... and their `///`
   continuations); `command` in the result says what ran.
 - The path-allowlist error names the path and both remedies.
-
-**Conflict risk.** Low. New module plus parameter plumbing in `stata_run`.
 
 ## 19. The 30s connect timeout came from the launcher, not Stata
 
@@ -504,8 +449,6 @@ handshake path.
 - `stata_run(fresh=True)` runs `capture postutil clear` + `clear all` first.
   `clear all` also closes postfiles and file handles. Logs are left alone: the
   server captures output through its own named logs.
-
-**Conflict risk.** Low. One parameter in `stata_run`, two log lines.
 
 ## 20. A swallowed error failed the run; agents never found long-job support
 
@@ -540,9 +483,6 @@ stops on the first error), routing `background=True` to another session (jobs
 often need the data loaded in `default`), and Stata version / core count in
 every result (`stata_manage_session(action="detect")` gives the version;
 `display c(processors)` the rest, when it matters).
-
-**Conflict risk.** Low. Two short edits in `stata_client.py`; one helper and
-the `FastMCP` call in `server.py`.
 
 ## 21. Agents still chose batch mode for long jobs
 
@@ -595,9 +535,6 @@ server's named log, and `stata_read_log` reads the running log. A file
 watcher (`watchdog`, `ReadDirectoryChangesW`) in the waiter: polling a small
 file twice a second costs nothing and adds no dependency.
 
-**Conflict risk.** Low. New module; the finished-task envelope is factored
-out of `_live_task_envelope`; `main()` gains one call.
-
 ## What is *not* worth doing
 
 Measured and rejected, so it does not get re-proposed:
@@ -609,18 +546,12 @@ Measured and rejected, so it does not get re-proposed:
   twice. `omit` saves bandwidth, not context, and risks blanking output on hosts
   that read `content[]`.
 
-## Syncing with upstream
+## Upstream
 
-```sh
-scripts/sync-fork.sh          # bash / Git Bash
-scripts\sync-fork.ps1         # PowerShell
-```
+`upstream` remains a remote. If it resumes, `git fetch upstream` and
+cherry-pick what is worth having; this branch is no longer rebased onto it.
 
-Either one fetches `upstream`, fast-forwards `main`, rebases `mine` onto it and
-reminds you to re-run the tests. On a conflict, fix the hunk, `git add`, then
-`git rebase --continue`; this file tells you what each commit was for.
-
-Regression tests for the patch series:
+Regression tests for these patches:
 
 ```sh
 .venv/Scripts/python.exe -m pytest \
@@ -644,5 +575,7 @@ Regression tests for the patch series:
   tests/execution/cancellation/test_auto_sessions_e2e.py \
   tests/execution/cancellation/test_mixed_workload_e2e.py \
   tests/execution/startup \
+  tests/server/test_wait_unit.py \
+  tests/execution/test_wait_cmd_e2e.py \
   -q --no-cov
 ```

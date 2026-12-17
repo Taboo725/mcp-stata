@@ -1,5 +1,5 @@
 {
-  "version": "3.2.7",
+  "version": "4.0.0",
   "invocation_type": "slash-command",
   "argument_hint": "[variable]",
   "allowed_tools": [

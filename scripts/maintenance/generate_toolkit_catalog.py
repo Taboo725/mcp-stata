@@ -120,7 +120,7 @@ def write_openai_yaml(skill_dir: Path, manifest: dict, *, description: str) -> s
     }
     lines = [f"{key}: {json.dumps(value)}" for key, value in data.items()]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return str(path.relative_to(ROOT))
+    return path.relative_to(ROOT).as_posix()
 
 
 def load_skill_docs() -> list[dict]:
@@ -161,7 +161,7 @@ def load_skill_docs() -> list[dict]:
                 "reference_docs": reference_docs,
                 "scripts": manifest.get("scripts", []),
                 "body": body,
-                "path": str(path.relative_to(ROOT)),
+                "path": path.relative_to(ROOT).as_posix(),
                 "openai_yaml_path": write_openai_yaml(path.parent, manifest, description=meta["description"]),
             }
         )
@@ -195,7 +195,7 @@ def load_agent_docs() -> list[dict]:
                 "trigger_text": manifest.get("trigger_text", meta["description"]),
                 "tools": manifest.get("tools", []),
                 "body": body,
-                "path": str(path.relative_to(ROOT)),
+                "path": path.relative_to(ROOT).as_posix(),
             }
         )
     for item in docs:
